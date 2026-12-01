@@ -1,0 +1,23 @@
+{
+  "xtal_hz": 114292500.0,
+  "tune_drive_pct": 48.0,
+  "dig_drive_pct": 100.0,
+  "freq_mhz": "14.074000",
+  "rx_gain": 1.0,
+  "rx_phase": 0.0,
+  "tx_gain": 1.0,
+  "tx_phase": 0.0,
+  "preamp_on": false,
+  "att_on": true,
+  "rx2_on": true,
+  "band_power_offsets": {
+    "0": 2.68,
+    "1": 2.68,
+    "2": 2.31,
+    "3": 2.68,
+    "4": 2.18,
+    "5": 2.68,
+    "6": 2.68,
+    "7": 2.68
+  }
+}

@@ -1,0 +1,16 @@
+I would like to paste the projects notes and Readme files the previous AI secession built as well as the code files. 
+There are a total of 6 text files I would like to send over to you. The first one is the Notes:
+
+cat Notes.md 
+
+cat Readme.md 
+
+cat g11_gui.py 
+
+cat g11_hw.py 
+
+cat g11_audio.py 
+
+cat g11_cat.py
+
+cat g11_config.json

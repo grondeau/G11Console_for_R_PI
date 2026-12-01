@@ -1,0 +1,1047 @@
+import json
+import os
+import time
+import tkinter as tk
+from tkinter import ttk
+import numpy as np
+
+
+from g11_audio import IQAudioEngine, WSJTXAudioBridge, ensure_virtual_sinks
+from g11_cat import HamlibCATServer
+import g11_hw as hw
+
+CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "g11_config.json"
+)
+
+
+class GenesisG11App:
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Genesis G11 Control")
+        self.root.geometry("470x810")
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.device = None
+        self.monitoring = True
+        self.initialized = False
+        self.current_filter = -1
+        self.reader = None
+        self.bridge = None
+
+        self.audio = IQAudioEngine()
+        self.audio_devices = {}
+        self.is_transmitting = False
+        self.tx_timeout_id = None
+        self.setup_win = None
+
+        self._load_config()
+        self._init_vars()
+        self._build_main_ui()
+
+        ensure_virtual_sinks()
+        self.refresh_audio_devices()
+        self.btn.config(text="Disconnect")
+
+        self.cat_server = HamlibCATServer(
+            port=4532,
+            on_freq=lambda hz: self.root.after(0, self._cat_set_freq, hz),
+            on_ptt=lambda on: self.root.after(0, self._cat_set_ptt, on),
+            get_freq=lambda: int(round(float(self.freq_var.get()) * 1e6)),
+            get_ptt=lambda: self.is_transmitting,
+        )
+        self.cat_server.start()
+        self.check_usb()
+        #self._keepalive_loop()
+        self._update_tx_meters()
+        self._update_panadapter()
+
+    def _init_vars(self):
+        """Initializes all Tk variables so main and Cal/Setup windows share state."""
+        self.freq_var = tk.StringVar(value=self.saved_freq)
+        self.xtal_var = tk.StringVar(value=f"{self.xtal_hz:.1f}")
+
+        self.preamp_var = tk.BooleanVar(value=self.saved_preamp)
+        self.att_var = tk.BooleanVar(value=self.saved_att)
+        self.rx2_var = tk.BooleanVar(value=self.saved_rx2)
+
+        self.audio_var = tk.StringVar()
+        self.rate_var = tk.StringVar(value="48000")
+        self.tone_var = tk.StringVar(value="1000")
+
+        # Separate Tune Tone Drive vs. WSJT-X / Digital TX Gain
+        self.tune_drive_var = tk.DoubleVar(value=self.saved_tune_drive)
+        self.dig_drive_var = tk.DoubleVar(value=self.saved_dig_drive)
+
+        # I/Q Balance
+        self.tx_gain_var = tk.DoubleVar(value=self.tx_gain)
+        self.tx_phase_var = tk.DoubleVar(value=self.tx_phase)
+        self.rx_gain_var = tk.DoubleVar(value=self.rx_gain)
+        self.rx_phase_var = tk.DoubleVar(value=self.rx_phase)
+
+        # Per-Band Power Calibration UI state
+        self.cal_band_var = tk.StringVar(value="F2: 60/40m")
+        self.cal_offset_var = tk.StringVar(
+            value=f"{self.band_power_offsets.get(2, 2.21):.2f}"
+        )
+
+    # --- Main Operating UI ---
+    def _build_main_ui(self):
+        # 1. Connection Header & Cal/Setup Button
+        top = tk.Frame(self.root)
+        top.pack(fill="x", padx=18, pady=(10, 6))
+
+        self.canvas = tk.Canvas(top, width=32, height=32, highlightthickness=0)
+        self.canvas.pack(side=tk.LEFT, padx=(0, 8))
+        self.light = self.canvas.create_oval(
+            3, 3, 29, 29, fill="#cc3333", outline="#333333", width=2
+        )
+        self.status_label = tk.Label(
+            top, text="Disconnected", font=("Sans", 10, "bold"), anchor="w"
+        )
+        self.status_label.pack(side=tk.LEFT, fill="x", expand=True)
+
+        self.setup_btn = tk.Button(
+            top, text="Cal / Setup", width=11, command=self.open_setup_window
+        )
+        self.setup_btn.pack(side=tk.RIGHT, padx=(4, 0))
+
+        self.btn = tk.Button(
+            top, text="Connect G11", width=11, command=self.toggle_connection
+        )
+        self.btn.pack(side=tk.RIGHT)
+
+        ttk.Separator(self.root, orient="horizontal").pack(fill="x", padx=18, pady=4)
+
+        # 2. VFO Frequency Control & 2x4 Band Presets (including 6m)
+        ff = tk.LabelFrame(self.root, text="VFO Frequency Control", padx=12, pady=6)
+        ff.pack(fill="x", padx=18, pady=4)
+
+        self.active_freq_label = tk.Label(
+            ff,
+            text=f"{float(self.saved_freq):.6f} MHz",
+            font=("Monospace", 15, "bold"),
+            fg="#1a5fb4",
+        )
+        self.active_freq_label.pack(pady=(0, 4))
+
+        row = tk.Frame(ff)
+        row.pack(pady=2)
+        tk.Label(row, text="Freq (MHz):").pack(side=tk.LEFT)
+        entry = tk.Entry(
+            row, textvariable=self.freq_var, width=12, font=("Monospace", 11)
+        )
+        entry.pack(side=tk.LEFT, padx=6)
+        entry.bind("<Return>", lambda e: self.apply_frequency())
+        self.tune_btn = tk.Button(
+            row, text="Set Freq", command=self.apply_frequency, state=tk.DISABLED
+        )
+        self.tune_btn.pack(side=tk.LEFT)
+
+        pf1, pf2 = tk.Frame(ff), tk.Frame(ff)
+        pf1.pack(pady=(6, 1))
+        pf2.pack(pady=(1, 0))
+        presets = (
+            ("160m", "1.840"),
+            ("80m", "3.573"),
+            ("40m", "7.074"),
+            ("30m", "10.136"),
+            ("20m", "14.074"),
+            ("15m", "21.074"),
+            ("10m", "28.074"),
+            ("6m", "50.313"),
+        )
+        self.preset_buttons = []
+        for idx, (label, mhz) in enumerate(presets):
+            b = tk.Button(
+                pf1 if idx < 4 else pf2,
+                text=label,
+                width=8,
+                font=("Sans", 8, "bold"),
+                state=tk.DISABLED,
+                command=lambda f=mhz: self.select_preset(f),
+            )
+            b.pack(side=tk.LEFT, padx=3)
+            self.preset_buttons.append(b)
+
+        # 3. Multiband Filter Relays & RX Front-End
+        rf_frame = tk.LabelFrame(
+            self.root, text="Band Filters & RX Front-End", padx=12, pady=6
+        )
+        rf_frame.pack(fill="x", padx=18, pady=4)
+
+        self.filter_status = tk.Label(
+            rf_frame, text="Active Filter: None", font=("Sans", 9, "bold")
+        )
+        self.filter_status.pack(pady=(0, 3))
+
+        r1, r2 = tk.Frame(rf_frame), tk.Frame(rf_frame)
+        r1.pack(pady=1)
+        r2.pack(pady=1)
+
+        self.filter_buttons = []
+        for idx, name, _, _ in hw.BAND_FILTERS:
+            fb = tk.Button(
+                r1 if idx < 4 else r2,
+                text=f"F{idx}: {name}",
+                width=9,
+                font=("Sans", 8),
+                state=tk.DISABLED,
+                command=lambda i=idx: self.set_band_filter(i),
+            )
+            fb.pack(side=tk.LEFT, padx=2)
+            self.filter_buttons.append(fb)
+
+        fe_row = tk.Frame(rf_frame)
+        fe_row.pack(pady=(5, 0))
+        self.preamp_chk = tk.Checkbutton(
+            fe_row,
+            text="RF Preamp",
+            variable=self.preamp_var,
+            command=self._on_frontend_change,
+        )
+        self.preamp_chk.pack(side=tk.LEFT, padx=10)
+
+        self.att_chk = tk.Checkbutton(
+            fe_row,
+            text="Attenuator",
+            variable=self.att_var,
+            command=self._on_frontend_change,
+        )
+        self.att_chk.pack(side=tk.LEFT, padx=10)
+
+        self.rx2_chk = tk.Checkbutton(
+            fe_row,
+            text="RX2 Ant",
+            variable=self.rx2_var,
+            command=self._on_frontend_change,
+        )
+        self.rx2_chk.pack(side=tk.LEFT, padx=10)
+
+        # 4. Transmitter, Tune Tone & Power/SWR Meters
+        tf = tk.LabelFrame(
+            self.root, text="Transmitter, Tune Tone & Meters", padx=12, pady=6
+        )
+        tf.pack(fill="x", padx=18, pady=4)
+
+        drive_row = tk.Frame(tf)
+        drive_row.pack(fill="x", pady=(0, 4))
+        tk.Label(drive_row, text="Tune Tone Drive (%):").pack(side=tk.LEFT)
+        tk.Scale(
+            drive_row,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.tune_drive_var,
+            length=220,
+            resolution=1,
+            command=self._on_tune_drive_change,
+        ).pack(side=tk.RIGHT)
+
+        ptt_row = tk.Frame(tf)
+        ptt_row.pack(fill="x", pady=2)
+        self.ptt_btn = tk.Button(
+            ptt_row,
+            text="KEY TX (Tune Tone)",
+            width=22,
+            font=("Sans", 10, "bold"),
+            bg="#e0e0e0",
+            state=tk.DISABLED,
+            command=self.toggle_tx,
+        )
+        self.ptt_btn.pack(side=tk.LEFT)
+        self.tx_badge = tk.Label(
+            ptt_row,
+            text="RX STANDBY",
+            font=("Sans", 10, "bold"),
+            fg="#ffffff",
+            bg="#555555",
+            width=15,
+            pady=4,
+        )
+        self.tx_badge.pack(side=tk.RIGHT)
+
+        mtr_row = tk.Frame(tf)
+        mtr_row.pack(fill="x", pady=(6, 2))
+        self.pwr_label = tk.Label(
+            mtr_row,
+            text="Fwd Pwr: -- W",
+            font=("Monospace", 11, "bold"),
+            fg="#1b5e20",
+        )
+        self.pwr_label.pack(side=tk.LEFT, padx=8)
+        self.swr_label = tk.Label(
+            mtr_row,
+            text="SWR: -- : 1",
+            font=("Monospace", 11, "bold"),
+            fg="#0d47a1",
+        )
+        self.swr_label.pack(side=tk.RIGHT, padx=8)
+
+        self.audio_status = tk.Label(
+            tf, text="Initializing audio...", font=("Sans", 8), fg="#444444"
+        )
+        self.audio_status.pack(anchor="w", pady=(2, 0))
+        
+        # 5. Wideband 48 kHz I/Q Panadapter & Waterfall
+        wf_frame = tk.LabelFrame(
+            self.root, text="48 kHz I/Q Panadapter (Click to Tune)", padx=8, pady=5
+        )
+        wf_frame.pack(fill="x", padx=18, pady=(4, 8))
+
+        self.wf_w = 380
+        self.spec_h = 68
+        self.wf_h = 80
+
+        self._wf_lut = self._build_waterfall_lut()
+        self._wf_tick = 0
+
+        # Top Canvas: Live FFT Spectrum + Frequency Scale + +5..+8 kHz Passband
+        self.spec_canvas = tk.Canvas(
+            wf_frame,
+            width=self.wf_w,
+            height=self.spec_h,
+            bg="#0b101a",
+            highlightthickness=1,
+            highlightbackground="#333333",
+            cursor="crosshair",
+        )
+        self.spec_canvas.pack()
+
+        x_lo = self.wf_w // 2
+        x_pb_lo = int(round(x_lo + (5000.0 / 48000.0) * self.wf_w))
+        x_pb_hi = int(round(x_lo + (8000.0 / 48000.0) * self.wf_w))
+        self.spec_canvas.create_rectangle(
+            x_pb_lo, 0, x_pb_hi, self.spec_h, fill="#16324f", outline=""
+        )
+        self.spec_canvas.create_line(
+            x_lo, 0, x_lo, self.spec_h, fill="#4fc3f7", dash=(2, 2)
+        )
+
+        for y_grid in (18, 35, 52):
+            self.spec_canvas.create_line(
+                0, y_grid, self.wf_w, y_grid, fill="#1c2638"
+            )
+        for khz in (-20, -10, 0, 10, 20):
+            xg = int(round(((khz * 1000.0 + 24000.0) / 48000.0) * self.wf_w))
+            lbl = "LO" if khz == 0 else f"{khz:+d}k"
+            self.spec_canvas.create_text(
+                xg, 8, text=lbl, fill="#8fa3bf", font=("Sans", 7)
+            )
+
+        self.spec_line = self.spec_canvas.create_line(
+            0, self.spec_h - 1, self.wf_w, self.spec_h - 1, fill="#ffd54f", width=1.2
+        )
+
+        # Bottom Canvas: Ring-buffer of 1px-tall PhotoImage strips (zero memory leak)
+        self.wf_canvas = tk.Canvas(
+            wf_frame,
+            width=self.wf_w,
+            height=self.wf_h,
+            bg="#000018",
+            highlightthickness=1,
+            highlightbackground="#333333",
+            cursor="crosshair",
+        )
+        self.wf_canvas.pack(pady=(2, 4))
+
+        blank_row = "{" + " ".join(["#000018"] * self.wf_w) + "}"
+        self._wf_strips = []
+        for y in range(self.wf_h):
+            img = tk.PhotoImage(width=self.wf_w, height=1)
+            img.put(blank_row)
+            item_id = self.wf_canvas.create_image(
+                0, y, anchor=tk.NW, image=img, tags="wf_row"
+            )
+            self._wf_strips.append((img, item_id))
+
+        self.spec_canvas.bind("<Button-1>", self._on_panadapter_click)
+        self.wf_canvas.bind("<Button-1>", self._on_panadapter_click)
+
+        ctrl_row = tk.Frame(wf_frame)
+        ctrl_row.pack(fill="x")
+
+        self.wf_ref_var = tk.DoubleVar(value=-35.0)
+        self.wf_rng_var = tk.DoubleVar(value=65.0)
+
+        tk.Label(ctrl_row, text="Ref (dB):", font=("Sans", 8)).pack(side=tk.LEFT)
+        tk.Scale(
+            ctrl_row,
+            from_=-90,
+            to=0,
+            resolution=5,
+            orient=tk.HORIZONTAL,
+            variable=self.wf_ref_var,
+            length=115,
+            showvalue=True,
+            font=("Sans", 7),
+        ).pack(side=tk.LEFT, padx=(2, 10))
+
+        tk.Label(ctrl_row, text="Range:", font=("Sans", 8)).pack(side=tk.LEFT)
+        tk.Scale(
+            ctrl_row,
+            from_=20,
+            to=100,
+            resolution=5,
+            orient=tk.HORIZONTAL,
+            variable=self.wf_rng_var,
+            length=115,
+            showvalue=True,
+            font=("Sans", 7),
+        ).pack(side=tk.LEFT, padx=2)
+
+
+        # --- Pop-Out Calibration & Setup Window ---
+    # --- Pop-Out Calibration & Setup Window ---
+    def open_setup_window(self):
+        if self.setup_win is not None and self.setup_win.winfo_exists():
+            self._sync_cal_band_to_active()
+            self.setup_win.deiconify()
+            self.setup_win.lift()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Genesis G11 — Calibration & Setup")
+        win.geometry("460x560")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
+        self.setup_win = win
+
+        # A. Si570 Crystal Calibration
+        cal_frame = tk.LabelFrame(
+            win, text="Si570 Crystal Calibration", padx=10, pady=6
+        )
+        cal_frame.pack(fill="x", padx=14, pady=(10, 5))
+
+        cal_row = tk.Frame(cal_frame)
+        cal_row.pack(fill="x")
+        tk.Label(cal_row, text="Xtal (Hz):").pack(side=tk.LEFT)
+        xtal_entry = tk.Entry(
+            cal_row, textvariable=self.xtal_var, width=13, font=("Monospace", 10)
+        )
+        xtal_entry.pack(side=tk.LEFT, padx=4)
+        xtal_entry.bind("<Return>", lambda e: self.apply_xtal_cal(0))
+
+        for delta_lbl, delta_hz in (
+            ("-500", -500),
+            ("-50", -50),
+            ("+50", 50),
+            ("+500", 500),
+        ):
+            tk.Button(
+                cal_row,
+                text=delta_lbl,
+                width=4,
+                font=("Sans", 8),
+                command=lambda d=delta_hz: self.apply_xtal_cal(d),
+            ).pack(side=tk.LEFT, padx=1)
+
+        self.ppm_label = tk.Label(
+            cal_frame,
+            text=self._format_ppm(),
+            font=("Sans", 8),
+            fg="#555555",
+        )
+        self.ppm_label.pack(anchor="w", pady=(3, 0))
+
+        # B. Per-Band Power Meter Calibration
+        pwr_cal_frame = tk.LabelFrame(
+            win, text="Per-Band Forward Power Calibration", padx=10, pady=6
+        )
+        pwr_cal_frame.pack(fill="x", padx=14, pady=5)
+
+        band_choices = [f"F{idx}: {name}" for idx, name, _, _ in hw.BAND_FILTERS]
+        p_row1 = tk.Frame(pwr_cal_frame)
+        p_row1.pack(fill="x", pady=2)
+        tk.Label(p_row1, text="Band Filter:").pack(side=tk.LEFT)
+        band_combo = ttk.Combobox(
+            p_row1,
+            textvariable=self.cal_band_var,
+            values=band_choices,
+            state="readonly",
+            width=13,
+        )
+        band_combo.pack(side=tk.LEFT, padx=6)
+        band_combo.bind("<<ComboboxSelected>>", lambda e: self._on_cal_band_selected())
+
+        tk.Label(p_row1, text="Offset Factor:").pack(side=tk.LEFT, padx=(8, 4))
+        tk.Label(
+            p_row1,
+            textvariable=self.cal_offset_var,
+            font=("Monospace", 10, "bold"),
+            fg="#1b5e20",
+            width=6,
+        ).pack(side=tk.LEFT)
+
+        p_row2 = tk.Frame(pwr_cal_frame)
+        p_row2.pack(fill="x", pady=(4, 0))
+        tk.Label(p_row2, text="Adjust:", font=("Sans", 8)).pack(side=tk.LEFT, padx=(0, 6))
+        for step_lbl, step_val in (
+            ("-0.05", -0.05),
+            ("-0.01", -0.01),
+            ("+0.01", 0.01),
+            ("+0.05", 0.05),
+        ):
+            tk.Button(
+                p_row2,
+                text=step_lbl,
+                width=6,
+                font=("Sans", 8),
+                command=lambda dv=step_val: self._adjust_band_power_offset(dv),
+            ).pack(side=tk.LEFT, padx=2)
+
+        tk.Button(
+            p_row2,
+            text="Reset",
+            width=6,
+            font=("Sans", 8),
+            command=self._reset_band_power_offset,
+        ).pack(side=tk.RIGHT)
+
+        # C. TX & RX I/Q Image Null Balance
+        iq_frame = tk.LabelFrame(
+            win, text="I/Q Image Null Balance", padx=10, pady=6
+        )
+        iq_frame.pack(fill="x", padx=14, pady=5)
+
+        sliders = (
+            ("TX Gain:", self.tx_gain_var, 0.85, 1.15, 0.002),
+            ("TX Phase (°):", self.tx_phase_var, -10.0, 10.0, 0.1),
+            ("RX Gain:", self.rx_gain_var, 0.85, 1.15, 0.002),
+            ("RX Phase (°):", self.rx_phase_var, -10.0, 10.0, 0.1),
+        )
+        for lbl, var, lo, hi, res in sliders:
+            r = tk.Frame(iq_frame)
+            r.pack(fill="x", pady=1)
+            tk.Label(r, text=lbl, width=11, anchor="w", font=("Sans", 8)).pack(
+                side=tk.LEFT
+            )
+            tk.Scale(
+                r,
+                from_=lo,
+                to=hi,
+                resolution=res,
+                orient=tk.HORIZONTAL,
+                variable=var,
+                length=275,
+                showvalue=True,
+                font=("Sans", 8),
+                command=self._on_iq_bal_change,
+            ).pack(side=tk.RIGHT)
+
+        # D. Audio Device, Tune Tone & WSJT-X Gain
+        af = tk.LabelFrame(
+            win, text="Audio I/Q & WSJT-X Drive Setup", padx=10, pady=6
+        )
+        af.pack(fill="x", padx=14, pady=5)
+
+        d_row = tk.Frame(af)
+        d_row.pack(fill="x", pady=2)
+        self.audio_combo = ttk.Combobox(
+            d_row, textvariable=self.audio_var, state="readonly", width=36
+        )
+        self.audio_combo["values"] = list(self.audio_devices.keys())
+        self.audio_combo.pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            d_row, text="↻", width=3, command=self.refresh_audio_devices
+        ).pack(side=tk.LEFT)
+
+        r_row = tk.Frame(af)
+        r_row.pack(fill="x", pady=(4, 2))
+        tk.Label(r_row, text="Rate:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            r_row,
+            textvariable=self.rate_var,
+            values=("48000", "96000"),
+            state="readonly",
+            width=7,
+        ).pack(side=tk.LEFT, padx=4)
+        tk.Label(r_row, text="Tune Hz:").pack(side=tk.LEFT, padx=(6, 0))
+        tk.Entry(r_row, textvariable=self.tone_var, width=6).pack(side=tk.LEFT, padx=4)
+        tk.Button(
+            r_row, text="Audio Test (No TX)", command=self.test_stereo_audio
+        ).pack(side=tk.RIGHT)
+
+        dig_row = tk.Frame(af)
+        dig_row.pack(fill="x", pady=(4, 0))
+        tk.Label(dig_row, text="WSJT-X / Digital TX Gain (%):").pack(side=tk.LEFT)
+        tk.Scale(
+            dig_row,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.dig_drive_var,
+            length=195,
+            resolution=1,
+            command=lambda _v: self._save_config(),
+        ).pack(side=tk.RIGHT)
+
+        self._sync_cal_band_to_active()
+
+    # --- Per-Band Power Calibration Helpers ---
+    def _get_selected_cal_band_idx(self):
+        try:
+            prefix = self.cal_band_var.get().split(":")[0]
+            return int(prefix.replace("F", ""))
+        except Exception:
+            return 2
+
+    def _sync_cal_band_to_active(self):
+        idx = self.current_filter if self.current_filter >= 0 else 2
+        name = hw.BAND_FILTERS[idx][1]
+        self.cal_band_var.set(f"F{idx}: {name}")
+        offset = self.band_power_offsets.get(
+            idx, hw.DEFAULT_BAND_POWER_OFFSETS.get(idx, 2.68)
+        )
+        self.cal_offset_var.set(f"{offset:.2f}")
+
+    def _on_cal_band_selected(self):
+        idx = self._get_selected_cal_band_idx()
+        offset = self.band_power_offsets.get(
+            idx, hw.DEFAULT_BAND_POWER_OFFSETS.get(idx, 2.68)
+        )
+        self.cal_offset_var.set(f"{offset:.2f}")
+
+    def _adjust_band_power_offset(self, delta):
+        idx = self._get_selected_cal_band_idx()
+        cur = self.band_power_offsets.get(
+            idx, hw.DEFAULT_BAND_POWER_OFFSETS.get(idx, 2.68)
+        )
+        new_val = round(max(0.10, min(10.0, cur + delta)), 3)
+        self.band_power_offsets[idx] = new_val
+        self.cal_offset_var.set(f"{new_val:.2f}")
+        self._save_config()
+
+    def _reset_band_power_offset(self):
+        idx = self._get_selected_cal_band_idx()
+        default_val = hw.DEFAULT_BAND_POWER_OFFSETS.get(idx, 2.68)
+        self.band_power_offsets[idx] = default_val
+        self.cal_offset_var.set(f"{default_val:.2f}")
+        self._save_config()
+        
+        # --- Panadapter & Waterfall Methods ---
+    @staticmethod
+    def _build_waterfall_lut():
+        """Builds a 256-entry hex RGB palette (dark blue -> cyan -> yellow -> red)."""
+        lut = []
+        for i in range(256):
+            if i < 64:
+                r, g, b = 0, 0, 24 + i * 3
+            elif i < 128:
+                t = i - 64
+                r, g, b = 0, t * 4, 216 - t
+            elif i < 192:
+                t = i - 128
+                r, g, b = t * 4, 255, max(0, 152 - t * 2)
+            else:
+                t = i - 192
+                r, g, b = 255, max(0, 255 - t * 4), 0
+            lut.append(f"#{r:02x}{g:02x}{b:02x}")
+        return lut
+
+    def _update_panadapter(self):
+        """Updates spectrum trace (~8 FPS) and scrolls 1px waterfall strip (~2.7 FPS)."""
+        if self.bridge is not None and self.bridge.running:
+            spec_db = self.bridge.get_spectrum_db(out_bins=self.wf_w)
+            if spec_db is not None and len(spec_db) == self.wf_w:
+                ref_db = float(self.wf_ref_var.get())
+                rng_db = max(10.0, float(self.wf_rng_var.get()))
+                floor_db = ref_db - rng_db
+
+                norm = np.clip((spec_db - floor_db) / rng_db, 0.0, 1.0)
+
+                # 1. Update Spectrum Line
+                ys = (self.spec_h - 2) - norm * (self.spec_h - 14)
+                coords = np.empty(self.wf_w * 2, dtype=np.float64)
+                coords[0::2] = np.arange(self.wf_w)
+                coords[1::2] = ys
+                self.spec_canvas.coords(self.spec_line, *coords.tolist())
+
+                # 2. Recycle bottom 1px PhotoImage strip to top row (zero allocation)
+                self._wf_tick = (self._wf_tick + 1) % 3
+                if self._wf_tick == 0:
+                    color_indices = (norm * 255.0).astype(np.int32)
+                    row_str = "{" + " ".join(self._wf_lut[idx] for idx in color_indices) + "}"
+                    img, item_id = self._wf_strips.pop()
+                    img.put(row_str)
+                    self.wf_canvas.move("wf_row", 0, 1)
+                    self.wf_canvas.coords(item_id, 0, 0)
+                    self._wf_strips.insert(0, (img, item_id))
+
+        self.root.after(120, self._update_panadapter)
+
+        
+    # --- TX Meters Loop ---
+    def _update_tx_meters(self):
+        if self.is_transmitting and self.reader is not None:
+            fwd_adc = self.reader.adc_fwd
+            ref_adc = self.reader.adc_ref
+            if fwd_adc > 0:
+                offset = self.band_power_offsets.get(self.current_filter, 2.68)
+                watts = hw.calc_pa_power_watts(fwd_adc, band_offset=offset)
+                swr = hw.calc_swr(fwd_adc, ref_adc, band_offset=offset)
+                self.pwr_label.config(text=f"Fwd Pwr: {watts:.2f} W")
+                self.swr_label.config(
+                    text=f"SWR: {swr:.2f} : 1",
+                    fg="#cc2222" if swr > 2.5 else "#0d47a1",
+                )
+            else:
+                self.pwr_label.config(text="Fwd Pwr: 0.00 W (ADC 0)")
+                self.swr_label.config(text="SWR: -- : 1", fg="#0d47a1")
+        else:
+            self.pwr_label.config(text="Fwd Pwr: -- W")
+            self.swr_label.config(text="SWR: -- : 1", fg="#0d47a1")
+        self.root.after(200, self._update_tx_meters)
+
+    # --- Audio & TX Handlers ---
+    def refresh_audio_devices(self):
+        self.audio_devices, default_label = self.audio.list_output_devices()
+        if hasattr(self, "audio_combo") and self.audio_combo.winfo_exists():
+            self.audio_combo["values"] = list(self.audio_devices.keys())
+        if default_label:
+            self.audio_var.set(default_label)
+
+    def _on_tune_drive_change(self, val):
+        self.audio.update_params(drive_pct=float(val))
+        self._save_config()
+
+    def _get_tone_hz(self):
+        try:
+            return float(self.tone_var.get())
+        except ValueError:
+            return 1000.0
+
+    def test_stereo_audio(self):
+        if self.is_transmitting:
+            return
+        try:
+            dev_idx = self.audio_devices.get(self.audio_var.get())
+            fs = int(self.rate_var.get())
+            self.audio.start(
+                dev_idx, fs, self._get_tone_hz(), self.tune_drive_var.get()
+            )
+            self.audio_status.config(
+                text=f"Playing 16-bit I/Q @ {fs} Hz (PTT OFF)...", fg="#28a745"
+            )
+            self.root.after(1500, self._end_audio_test)
+        except Exception as e:
+            self.audio_status.config(text=f"Audio Err: {e}", fg="#cc3333")
+
+    def _end_audio_test(self):
+        if not self.is_transmitting:
+            self.audio.stop()
+            self.audio_status.config(text="Audio test complete", fg="#333333")
+
+    def toggle_tx(self):
+        self.stop_tx() if self.is_transmitting else self.start_tx()
+
+    def start_tx(self):
+     if self.device is None:
+         return
+     try:
+         dev_idx = self.audio_devices.get(self.audio_var.get())
+         if_offset = self.bridge.if_offset_hz if self.bridge else 5000.0
+         tx_tone_hz = self._get_tone_hz() + if_offset
+         self.audio.start(
+             dev_idx,
+             int(self.rate_var.get()),
+             tx_tone_hz,
+             self.tune_drive_var.get(),
+         )
+         time.sleep(0.03)
+         hw.set_ptt(self.device, True)
+         self.is_transmitting = True
+         self.ptt_btn.config(text="UNKEY TX (STOP)", bg="#ffcccc")
+         self.tx_badge.config(text="TUNE TX", bg="#cc2222")
+         self.audio_status.config(
+             text=f"Transmitting tune tone ({self.tune_drive_var.get():.0f}% drive)...",
+             fg="#cc2222",
+         )
+         self.tx_timeout_id = self.root.after(10000, self.stop_tx)
+     except Exception as e:
+         self.stop_tx()
+         self.audio_status.config(text=f"TX Start Err: {e}", fg="#cc3333")
+    
+    def stop_tx(self):
+        if self.tx_timeout_id is not None:
+            self.root.after_cancel(self.tx_timeout_id)
+            self.tx_timeout_id = None
+        if self.device is not None:
+            try:
+                hw.set_ptt(self.device, False)
+            except Exception:
+                pass
+        time.sleep(0.02)
+        self.audio.stop()
+        if self.bridge is not None:
+            self.bridge.stop_tx_bridge()
+        self.is_transmitting = False
+        self.ptt_btn.config(text="KEY TX (Tune Tone)", bg="#e0e0e0")
+        self.tx_badge.config(text="RX STANDBY", bg="#555555")
+        self.audio_status.config(text="TX unkeyed cleanly", fg="#333333")
+
+    # --- Filter, Frequency & USB Handlers ---
+    def set_band_filter(self, filter_idx):
+        if self.device is None or self.is_transmitting:
+            return
+        hw.send_hid_cmd(self.device, "B_FILTER", val=filter_idx)
+        self.current_filter = filter_idx
+        band_name = hw.BAND_FILTERS[filter_idx][1]
+        self.filter_status.config(
+            text=f"Active Filter: F{filter_idx} ({band_name})", fg="#28a745"
+        )
+        for i, btn in enumerate(self.filter_buttons):
+            btn.config(relief=tk.SUNKEN if i == filter_idx else tk.RAISED)
+        if self.setup_win is not None and self.setup_win.winfo_exists():
+            self._sync_cal_band_to_active()
+
+    def select_preset(self, mhz_str):
+        self.freq_var.set(mhz_str)
+        self.apply_frequency()
+
+    def apply_frequency(self):
+        if self.device is None or self.is_transmitting:
+            return
+        try:
+            rf_hz = int(round(float(self.freq_var.get()) * 1e6))
+            target_filt, _ = hw.get_filter_for_freq(rf_hz)
+            if target_filt != self.current_filter:
+                self.set_band_filter(target_filt)
+                time.sleep(0.06)
+            if_offset = int(round(getattr(self.bridge, "if_offset_hz", 5000.0)))
+            hw_lo_rf_hz = rf_hz - if_offset
+            lo_hz, regs = hw.calc_si570_registers(hw_lo_rf_hz, self.xtal_hz)
+            hw.send_hid_cmd(self.device, "SET_FREQ", lo_hz=lo_hz, regs=regs)
+            self.active_freq_label.config(text=f"{rf_hz / 1e6:.6f} MHz")
+            self._save_config()
+        except Exception as e:
+            print(f"apply_frequency error: {e}")
+            self.status_label.config(text=f"Err: {e}")
+
+    def _on_panadapter_click(self, event):
+        """Tunes dial VFO so clicked RF signal lands at +1.5 kHz audio (+6.5 kHz above LO)."""
+        if self.device is None or self.is_transmitting:
+            return
+        try:
+            x = max(0, min(self.wf_w - 1, event.x))
+            offset_from_lo_hz = ((x / float(self.wf_w)) - 0.5) * 48000.0
+            if_offset = float(getattr(self.bridge, "if_offset_hz", 5000.0))
+            cur_dial_hz = float(self.freq_var.get()) * 1e6
+            cur_hw_lo_hz = cur_dial_hz - if_offset
+            clicked_rf_hz = cur_hw_lo_hz + offset_from_lo_hz
+            new_dial_mhz = (clicked_rf_hz - 1500.0) / 1e6
+            self.freq_var.set(f"{new_dial_mhz:.6f}")
+            self.apply_frequency()
+        except Exception as e:
+            print(f"_on_panadapter_click error: {e}")
+            self.status_label.config(text=f"Tune Err: {e}")
+
+
+    def toggle_connection(self):
+        if not self.monitoring:
+            self.monitoring = True
+            self.btn.config(text="Disconnect")
+            self.check_usb()
+        else:
+            self.monitoring = False
+            self.disconnect_device()
+            self.btn.config(text="Connect G11")
+            self.set_indicator(False, "Disconnected")
+
+    def check_usb(self):
+        if not self.monitoring:
+            return
+        found = hw.is_g11_present()
+        if found and self.device is None:
+            try:
+                self.device = hw.open_g11()
+                self.reader = hw.G11ReaderThread(self.device)
+                self.reader.start()
+                self.set_indicator(True, "G11 Connected")
+                if not self.initialized:
+                    hw.init_g11(self.device)
+                    self._on_frontend_change()
+                    self.initialized = True
+                    self.apply_frequency()
+                try:
+                    dev_idx = self.audio_devices.get(self.audio_var.get())
+                    self.bridge = WSJTXAudioBridge(dev_idx)
+                    self.bridge.start_rx()
+                    self._on_iq_bal_change()
+                    self.audio_status.config(
+                        text="WSJT-X RX Waterfall Bridge Active", fg="#28a745"
+                    )
+                except Exception as e:
+                    self.audio_status.config(text=f"RX Bridge Err: {e}", fg="#cc3333")
+            except IOError as e:
+                self.set_indicator(False, f"USB Error: {e}")
+        elif not found:
+            if self.device is not None:
+                self.disconnect_device()
+            self.set_indicator(False, "Waiting for G11 power-on...")
+        self.root.after(150, self.check_usb)
+
+    def _keepalive_loop(self):
+        if self.device is not None and self.initialized and not self.is_transmitting:
+            hw.send_keepalive(self.device, max(0, self.current_filter))
+        self.root.after(1000, self._keepalive_loop)
+
+    def disconnect_device(self):
+        if self.is_transmitting:
+            self.stop_tx()
+        if self.bridge is not None:
+            self.bridge.stop()
+            self.bridge = None
+        if self.reader is not None:
+            self.reader.stop()
+            self.reader = None
+        if self.device is not None:
+            try:
+                self.device.close()
+            except Exception:
+                pass
+            self.device = None
+        self.initialized = False
+        self.current_filter = -1
+
+    def set_indicator(self, connected, msg):
+        self.canvas.itemconfig(
+            self.light, fill="#28a745" if connected else "#cc3333"
+        )
+        self.status_label.config(text=msg)
+        state = tk.NORMAL if connected else tk.DISABLED
+        self.tune_btn.config(state=state)
+        self.ptt_btn.config(state=state)
+        for b in self.preset_buttons + self.filter_buttons:
+            b.config(state=state)
+        for chk in (self.preamp_chk, self.att_chk, self.rx2_chk):
+            chk.config(state=state)
+
+    def on_close(self):
+        self.monitoring = False
+        self.disconnect_device()
+        self.cat_server.stop()
+        self.root.destroy()
+
+    def _cat_set_freq(self, hz):
+        self.freq_var.set(f"{hz / 1e6:.6f}")
+        self.apply_frequency()
+
+    def _cat_set_ptt(self, ptt_on):
+        if ptt_on and not self.is_transmitting:
+            if self.device is None:
+                return
+            try:
+                if self.bridge is not None:
+                    self._on_iq_bal_change()
+                    self.bridge.start_tx_bridge(drive_pct=self.dig_drive_var.get())
+                time.sleep(0.03)
+                hw.set_ptt(self.device, True)
+                self.is_transmitting = True
+                self.tx_badge.config(text="WSJT-X TX", bg="#cc2222")
+                self.tx_timeout_id = self.root.after(20000, self.stop_tx)
+            except Exception as e:
+                self.stop_tx()
+                self.audio_status.config(text=f"WSJT-X TX Err: {e}", fg="#cc3333")
+        elif not ptt_on and self.is_transmitting:
+            self.stop_tx()
+
+        # --- Persistence & Calibration Callbacks ---
+    def _load_config(self):
+        self.band_power_offsets = dict(hw.DEFAULT_BAND_POWER_OFFSETS)
+        try:
+            with open(CONFIG_PATH, "r") as f:
+                cfg = json.load(f)
+            self.xtal_hz = float(cfg.get("xtal_hz", 114285000.0))
+            self.saved_tune_drive = float(
+                cfg.get("tune_drive_pct", cfg.get("drive_pct", 15.0))
+            )
+            self.saved_dig_drive = float(cfg.get("dig_drive_pct", 100.0))
+            self.saved_freq = str(cfg.get("freq_mhz", "14.074"))
+            self.rx_gain = float(cfg.get("rx_gain", 1.0))
+            self.rx_phase = float(cfg.get("rx_phase", 0.0))
+            self.tx_gain = float(cfg.get("tx_gain", 1.0))
+            self.tx_phase = float(cfg.get("tx_phase", 0.0))
+            self.saved_preamp = bool(cfg.get("preamp_on", False))
+            self.saved_att = bool(cfg.get("att_on", False))
+            self.saved_rx2 = bool(cfg.get("rx2_on", False))
+
+            saved_offsets = cfg.get("band_power_offsets", {})
+            for k, v in saved_offsets.items():
+                self.band_power_offsets[int(k)] = float(v)
+        except Exception:
+            self.xtal_hz = 114285000.0
+            self.saved_tune_drive = 15.0
+            self.saved_dig_drive = 100.0
+            self.saved_freq = "14.074"
+            self.rx_gain = 1.0
+            self.rx_phase = 0.0
+            self.tx_gain = 1.0
+            self.tx_phase = 0.0
+            self.saved_preamp = False
+            self.saved_att = False
+            self.saved_rx2 = False
+
+    def _save_config(self):
+        try:
+            cfg = {
+                "xtal_hz": float(self.xtal_hz),
+                "tune_drive_pct": float(self.tune_drive_var.get()),
+                "dig_drive_pct": float(self.dig_drive_var.get()),
+                "freq_mhz": str(self.freq_var.get()),
+                "rx_gain": float(self.rx_gain_var.get()),
+                "rx_phase": float(self.rx_phase_var.get()),
+                "tx_gain": float(self.tx_gain_var.get()),
+                "tx_phase": float(self.tx_phase_var.get()),
+                "preamp_on": bool(self.preamp_var.get()),
+                "att_on": bool(self.att_var.get()),
+                "rx2_on": bool(self.rx2_var.get()),
+                "band_power_offsets": {
+                    str(k): float(v) for k, v in self.band_power_offsets.items()
+                },
+            }
+            with open(CONFIG_PATH, "w") as f:
+                json.dump(cfg, f, indent=2)
+        except Exception as e:
+            print(f"Config save err: {e}")
+
+    def _on_frontend_change(self):
+        if self.device is not None:
+            hw.set_preamp(self.device, self.preamp_var.get())
+            hw.set_attenuator(self.device, self.att_var.get())
+            hw.set_rx_antenna(self.device, self.rx2_var.get())
+        self._save_config()
+
+    def _format_ppm(self):
+        ppm = ((self.xtal_hz - 114285000.0) / 114285000.0) * 1e6
+        return f"Offset from nominal 114.285 MHz: {ppm:+.2f} ppm"
+
+    def apply_xtal_cal(self, delta_xtal_hz=0.0):
+        try:
+            base = float(self.xtal_var.get())
+            self.xtal_hz = base + float(delta_xtal_hz)
+            self.xtal_var.set(f"{self.xtal_hz:.1f}")
+            if hasattr(self, "ppm_label") and self.ppm_label.winfo_exists():
+                self.ppm_label.config(text=self._format_ppm())
+            self._save_config()
+            self.apply_frequency()
+        except ValueError:
+            self.status_label.config(text="Invalid Xtal Hz")
+
+    def _on_iq_bal_change(self, _val=None):
+        if self.bridge is not None:
+            self.bridge.tx_gain = float(self.tx_gain_var.get())
+            self.bridge.tx_phase_deg = float(self.tx_phase_var.get())
+            self.bridge.rx_gain = float(self.rx_gain_var.get())
+            self.bridge.rx_phase_deg = float(self.rx_phase_var.get())
+        self._save_config()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    GenesisG11App(root)
+    root.mainloop()
+# --- Persistence & Calibration Callbacks ---
+
