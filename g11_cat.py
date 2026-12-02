@@ -11,18 +11,23 @@ class HamlibCATServer(threading.Thread):
         port=4532,
         on_freq=None,
         on_ptt=None,
+        on_mode=None,
         get_freq=None,
         get_ptt=None,
+        get_mode=None,
     ):
         super().__init__(daemon=True)
         self.host = host
         self.port = port
         self.on_freq = on_freq
         self.on_ptt = on_ptt
+        self.on_mode = on_mode
         self.get_freq = get_freq
         self.get_ptt = get_ptt
+        self.get_mode = get_mode
         self.running = True
         self.sock = None
+
 
     def run(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -92,9 +97,13 @@ class HamlibCATServer(threading.Thread):
             return "RPRT 0\n"
 
         if op in ("m", "\\get_mode"):
-            return "USB\n3000\n"
+            mode = self.get_mode() if self.get_mode else "USB"
+            return f"{mode}\n3000\n"
 
-        if op in ("M", "\\set_mode"):
+        if op in ("M", "\\set_mode") and len(parts) >= 2:
+            new_mode = arg.upper()
+            if new_mode in ("USB", "LSB") and self.on_mode:
+                self.on_mode(new_mode)
             return "RPRT 0\n"
 
         if op in ("v", "\\get_vfo"):

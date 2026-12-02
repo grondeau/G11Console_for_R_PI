@@ -4,9 +4,12 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import numpy as np
-
-
-from g11_audio import IQAudioEngine, WSJTXAudioBridge, ensure_virtual_sinks
+from g11_audio import (
+    IQAudioEngine,
+    RXMonitorLoopback,
+    WSJTXAudioBridge,
+    ensure_virtual_sinks,
+)
 from g11_cat import HamlibCATServer
 import g11_hw as hw
 
@@ -20,7 +23,7 @@ class GenesisG11App:
     def __init__(self, root):
         self.root = root
         self.root.title("Genesis G11 Control")
-        self.root.geometry("470x810")
+        self.root.geometry("470x915")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -32,6 +35,7 @@ class GenesisG11App:
         self.bridge = None
 
         self.audio = IQAudioEngine()
+        self.rx_monitor = RXMonitorLoopback()
         self.audio_devices = {}
         self.is_transmitting = False
         self.tx_timeout_id = None
@@ -43,15 +47,21 @@ class GenesisG11App:
 
         ensure_virtual_sinks()
         self.refresh_audio_devices()
+        if self.mon_enabled_var.get():
+            self.rx_monitor.volume_pct = int(self.mon_vol_var.get())
+            self.rx_monitor.start()
         self.btn.config(text="Disconnect")
 
         self.cat_server = HamlibCATServer(
             port=4532,
             on_freq=lambda hz: self.root.after(0, self._cat_set_freq, hz),
             on_ptt=lambda on: self.root.after(0, self._cat_set_ptt, on),
+            on_mode=lambda m: self.root.after(0, self.set_mode, m),
             get_freq=lambda: int(round(float(self.freq_var.get()) * 1e6)),
             get_ptt=lambda: self.is_transmitting,
+            get_mode=lambda: self.mode_var.get(),
         )
+        
         self.cat_server.start()
         self.check_usb()
         #self._keepalive_loop()
@@ -70,6 +80,11 @@ class GenesisG11App:
         self.audio_var = tk.StringVar()
         self.rate_var = tk.StringVar(value="48000")
         self.tone_var = tk.StringVar(value="1000")
+        
+        # Operating Mode & Pi Headphone Monitor
+        self.mode_var = tk.StringVar(value=self.saved_mode)
+        self.mon_enabled_var = tk.BooleanVar(value=self.saved_mon_enabled)
+        self.mon_vol_var = tk.DoubleVar(value=self.saved_mon_vol)
 
         # Separate Tune Tone Drive vs. WSJT-X / Digital TX Gain
         self.tune_drive_var = tk.DoubleVar(value=self.saved_tune_drive)
@@ -80,6 +95,12 @@ class GenesisG11App:
         self.tx_phase_var = tk.DoubleVar(value=self.tx_phase)
         self.rx_gain_var = tk.DoubleVar(value=self.rx_gain)
         self.rx_phase_var = tk.DoubleVar(value=self.rx_phase)
+        
+        # RX Audio Passband Filter State
+        self.rx_filt_enabled_var = tk.BooleanVar(value=self.saved_filt_enabled)
+        self.rx_filt_low_var = tk.IntVar(value=self.saved_filt_low)
+        self.rx_filt_high_var = tk.IntVar(value=self.saved_filt_high)
+        self.rx_filt_preset_var = tk.StringVar(value=self.saved_filt_preset)
 
         # Per-Band Power Calibration UI state
         self.cal_band_var = tk.StringVar(value="F2: 60/40m")
@@ -135,10 +156,30 @@ class GenesisG11App:
         )
         entry.pack(side=tk.LEFT, padx=6)
         entry.bind("<Return>", lambda e: self.apply_frequency())
+        
         self.tune_btn = tk.Button(
             row, text="Set Freq", command=self.apply_frequency, state=tk.DISABLED
         )
         self.tune_btn.pack(side=tk.LEFT)
+
+        self.usb_btn = tk.Button(
+            row,
+            text="USB",
+            width=4,
+            font=("Sans", 8, "bold"),
+            command=lambda: self.set_mode("USB"),
+        )
+        self.usb_btn.pack(side=tk.LEFT, padx=(8, 2))
+
+        self.lsb_btn = tk.Button(
+            row,
+            text="LSB",
+            width=4,
+            font=("Sans", 8, "bold"),
+            command=lambda: self.set_mode("LSB"),
+        )
+        self.lsb_btn.pack(side=tk.LEFT, padx=2)
+        self._update_mode_ui()
 
         pf1, pf2 = tk.Frame(ff), tk.Frame(ff)
         pf1.pack(pady=(6, 1))
@@ -219,8 +260,75 @@ class GenesisG11App:
             command=self._on_frontend_change,
         )
         self.rx2_chk.pack(side=tk.LEFT, padx=10)
+        
+        # 4a. RX Audio Passband Filter (CW / SSB / Digital)
+        af_frame = tk.LabelFrame(
+            self.root, text="RX Audio Passband Filter", padx=12, pady=6
+        )
+        af_frame.pack(fill="x", padx=18, pady=4)
 
-        # 4. Transmitter, Tune Tone & Power/SWR Meters
+        af_presets_row = tk.Frame(af_frame)
+        af_presets_row.pack(pady=(0, 4))
+
+        self.af_presets = (
+            ("Dig 3.1k", 100, 3200),
+            ("SSB 2.4k", 300, 2700),
+            ("SSB 1.8k", 400, 2200),
+            ("CW 500Hz", 400, 900),
+            ("CW 250Hz", 525, 775),
+        )
+        self.af_preset_buttons = {}
+        for label, low_hz, high_hz in self.af_presets:
+            b = tk.Button(
+                af_presets_row,
+                text=label,
+                width=7,
+                font=("Sans", 8, "bold"),
+                command=lambda l=label, lo=low_hz, hi=high_hz: self._select_rx_filter_preset(l, lo, hi),
+            )
+            b.pack(side=tk.LEFT, padx=2)
+            self.af_preset_buttons[label] = b
+
+        af_tune_row = tk.Frame(af_frame)
+        af_tune_row.pack(pady=(2, 0))
+
+        self.af_enable_chk = tk.Checkbutton(
+            af_tune_row,
+            text="Active",
+            variable=self.rx_filt_enabled_var,
+            command=self._apply_rx_filter,
+        )
+        self.af_enable_chk.pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Label(af_tune_row, text="Low (Hz):", font=("Sans", 8)).pack(side=tk.LEFT)
+        self.af_low_spin = tk.Spinbox(
+            af_tune_row,
+            from_=50,
+            to=4000,
+            increment=25,
+            width=5,
+            textvariable=self.rx_filt_low_var,
+            command=self._on_rx_filter_manual,
+        )
+        self.af_low_spin.pack(side=tk.LEFT, padx=(2, 8))
+        self.af_low_spin.bind("<Return>", lambda e: self._on_rx_filter_manual())
+
+        tk.Label(af_tune_row, text="High (Hz):", font=("Sans", 8)).pack(side=tk.LEFT)
+        self.af_high_spin = tk.Spinbox(
+            af_tune_row,
+            from_=150,
+            to=6000,
+            increment=25,
+            width=5,
+            textvariable=self.rx_filt_high_var,
+            command=self._on_rx_filter_manual,
+        )
+        self.af_high_spin.pack(side=tk.LEFT, padx=2)
+        self.af_high_spin.bind("<Return>", lambda e: self._on_rx_filter_manual())
+
+        self._update_rx_filter_ui()
+
+        # 4b. Transmitter, Tune Tone & Power/SWR Meters
         tf = tk.LabelFrame(
             self.root, text="Transmitter, Tune Tone & Meters", padx=12, pady=6
         )
@@ -279,6 +387,29 @@ class GenesisG11App:
             fg="#0d47a1",
         )
         self.swr_label.pack(side=tk.RIGHT, padx=8)
+        
+        mon_row = tk.Frame(tf)
+        mon_row.pack(fill="x", pady=(4, 2))
+        tk.Checkbutton(
+            mon_row,
+            text="Pi Phones Monitor",
+            variable=self.mon_enabled_var,
+            command=self._on_monitor_toggle,
+        ).pack(side=tk.LEFT)
+        tk.Label(mon_row, text="Vol:", font=("Sans", 8)).pack(side=tk.LEFT, padx=(10, 2))
+        tk.Scale(
+            mon_row,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.mon_vol_var,
+            length=150,
+            resolution=5,
+            showvalue=True,
+            font=("Sans", 7),
+            command=self._on_monitor_vol_change,
+        ).pack(side=tk.LEFT)
+        
 
         self.audio_status = tk.Label(
             tf, text="Initializing audio...", font=("Sans", 8), fg="#444444"
@@ -313,9 +444,10 @@ class GenesisG11App:
         x_lo = self.wf_w // 2
         x_pb_lo = int(round(x_lo + (5000.0 / 48000.0) * self.wf_w))
         x_pb_hi = int(round(x_lo + (8000.0 / 48000.0) * self.wf_w))
-        self.spec_canvas.create_rectangle(
+        self.pb_rect = self.spec_canvas.create_rectangle(
             x_pb_lo, 0, x_pb_hi, self.spec_h, fill="#16324f", outline=""
         )
+        self._update_passband_overlay()
         self.spec_canvas.create_line(
             x_lo, 0, x_lo, self.spec_h, fill="#4fc3f7", dash=(2, 2)
         )
@@ -334,6 +466,22 @@ class GenesisG11App:
         self.spec_line = self.spec_canvas.create_line(
             0, self.spec_h - 1, self.wf_w, self.spec_h - 1, fill="#ffd54f", width=1.2
         )
+        # Shaded RX passband region + crisp low/high cutoff lines
+        self.pb_rect = self.spec_canvas.create_rectangle(
+            0, 0, 0, self.spec_h,
+            fill="#1a5fb4",
+            outline="",
+            stipple="gray25",  # Semi-transparent tint on Tkinter Canvas
+        )
+        self.pb_low_line = self.spec_canvas.create_line(
+            0, 0, 0, self.spec_h, fill="#4da3ff", width=1, dash=(3, 2)
+        )
+        self.pb_high_line = self.spec_canvas.create_line(
+            0, 0, 0, self.spec_h, fill="#4da3ff", width=1, dash=(3, 2)
+        )
+        # Keep spectrum trace drawn on top of the shaded passband
+        self.spec_canvas.tag_raise(self.spec_line)
+
 
         # Bottom Canvas: Ring-buffer of 1px-tall PhotoImage strips (zero memory leak)
         self.wf_canvas = tk.Canvas(
@@ -391,7 +539,50 @@ class GenesisG11App:
             showvalue=True,
             font=("Sans", 7),
         ).pack(side=tk.LEFT, padx=2)
+        
+    def _update_passband_overlay(self):
+        """Draws the active RX audio passband edges on the spectrum canvas."""
+        if not hasattr(self, "spec_canvas") or not hasattr(self, "pb_high_line"):
+            return
+            
+        if not self.rx_filt_enabled_var.get():
+            self.spec_canvas.itemconfigure(self.pb_rect, state="hidden")
+            self.spec_canvas.itemconfigure(self.pb_low_line, state="hidden")
+            self.spec_canvas.itemconfigure(self.pb_high_line, state="hidden")
+            return
 
+        try:
+            low_hz = float(self.rx_filt_low_var.get())
+            high_hz = float(self.rx_filt_high_var.get())
+        except (ValueError, tk.TclError):
+            return
+
+        fs = 48000.0
+        if_hz = self.bridge.if_offset_hz if self.bridge is not None else 5000.0
+
+        # Calculate baseband RF offsets relative to the hardware LO
+        if self.mode_var.get() == "LSB":
+            f1 = if_hz - high_hz
+            f2 = if_hz - low_hz
+        else:  # USB
+            f1 = if_hz + low_hz
+            f2 = if_hz + high_hz
+
+        # Map [-24 kHz .. +24 kHz] onto [0 .. self.wf_w]
+        x1 = ((f1 + (fs / 2.0)) / fs) * self.wf_w
+        x2 = ((f2 + (fs / 2.0)) / fs) * self.wf_w
+
+        x1 = max(0.0, min(float(self.wf_w), x1))
+        x2 = max(0.0, min(float(self.wf_w), x2))
+
+        self.spec_canvas.itemconfigure(self.pb_rect, state="normal")
+        self.spec_canvas.itemconfigure(self.pb_low_line, state="normal")
+        self.spec_canvas.itemconfigure(self.pb_high_line, state="normal")
+
+        self.spec_canvas.coords(self.pb_rect, x1, 0, x2, self.spec_h)
+        self.spec_canvas.coords(self.pb_low_line, x1, 0, x1, self.spec_h)
+        self.spec_canvas.coords(self.pb_high_line, x2, 0, x2, self.spec_h)
+    
 
         # --- Pop-Out Calibration & Setup Window ---
     # --- Pop-Out Calibration & Setup Window ---
@@ -751,6 +942,7 @@ class GenesisG11App:
              self.tune_drive_var.get(),
          )
          time.sleep(0.03)
+         self.rx_monitor.set_tx_mute(True) 
          hw.set_ptt(self.device, True)
          self.is_transmitting = True
          self.ptt_btn.config(text="UNKEY TX (STOP)", bg="#ffcccc")
@@ -771,6 +963,7 @@ class GenesisG11App:
         if self.device is not None:
             try:
                 hw.set_ptt(self.device, False)
+                self.rx_monitor.set_tx_mute(False)
             except Exception:
                 pass
         time.sleep(0.02)
@@ -821,7 +1014,7 @@ class GenesisG11App:
             self.status_label.config(text=f"Err: {e}")
 
     def _on_panadapter_click(self, event):
-        """Tunes dial VFO so clicked RF signal lands at +1.5 kHz audio (+6.5 kHz above LO)."""
+        """Tunes dial VFO so clicked RF signal lands at passband center (+/-1.5 kHz)."""
         if self.device is None or self.is_transmitting:
             return
         try:
@@ -831,12 +1024,14 @@ class GenesisG11App:
             cur_dial_hz = float(self.freq_var.get()) * 1e6
             cur_hw_lo_hz = cur_dial_hz - if_offset
             clicked_rf_hz = cur_hw_lo_hz + offset_from_lo_hz
-            new_dial_mhz = (clicked_rf_hz - 1500.0) / 1e6
+            audio_center = -1500.0 if self.mode_var.get() == "LSB" else 1500.0
+            new_dial_mhz = (clicked_rf_hz - audio_center) / 1e6
             self.freq_var.set(f"{new_dial_mhz:.6f}")
             self.apply_frequency()
         except Exception as e:
             print(f"_on_panadapter_click error: {e}")
             self.status_label.config(text=f"Tune Err: {e}")
+
 
 
     def toggle_connection(self):
@@ -868,7 +1063,9 @@ class GenesisG11App:
                 try:
                     dev_idx = self.audio_devices.get(self.audio_var.get())
                     self.bridge = WSJTXAudioBridge(dev_idx)
+                    self._apply_rx_filter()
                     self.bridge.start_rx()
+                    self.bridge.mode = self.mode_var.get()
                     self._on_iq_bal_change()
                     self.audio_status.config(
                         text="WSJT-X RX Waterfall Bridge Active", fg="#28a745"
@@ -921,6 +1118,7 @@ class GenesisG11App:
 
     def on_close(self):
         self.monitoring = False
+        self.rx_monitor.stop()
         self.disconnect_device()
         self.cat_server.stop()
         self.root.destroy()
@@ -938,6 +1136,7 @@ class GenesisG11App:
                     self._on_iq_bal_change()
                     self.bridge.start_tx_bridge(drive_pct=self.dig_drive_var.get())
                 time.sleep(0.03)
+                self.rx_monitor.set_tx_mute(True) 
                 hw.set_ptt(self.device, True)
                 self.is_transmitting = True
                 self.tx_badge.config(text="WSJT-X TX", bg="#cc2222")
@@ -967,6 +1166,15 @@ class GenesisG11App:
             self.saved_preamp = bool(cfg.get("preamp_on", False))
             self.saved_att = bool(cfg.get("att_on", False))
             self.saved_rx2 = bool(cfg.get("rx2_on", False))
+            self.saved_mode = str(cfg.get("mode", "USB"))
+            self.saved_mon_enabled = bool(cfg.get("mon_enabled", True))
+            self.saved_mon_vol = float(cfg.get("mon_vol", 70.0))
+            self.saved_filt_enabled = bool(cfg.get("rx_filt_enabled", True))
+            self.saved_filt_low = int(cfg.get("rx_filt_low", 100))
+            self.saved_filt_high = int(cfg.get("rx_filt_high", 3200))
+            self.saved_filt_preset = str(cfg.get("rx_filt_preset", "Dig 3.1k"))
+
+
 
             saved_offsets = cfg.get("band_power_offsets", {})
             for k, v in saved_offsets.items():
@@ -983,6 +1191,15 @@ class GenesisG11App:
             self.saved_preamp = False
             self.saved_att = False
             self.saved_rx2 = False
+            self.saved_mode = "USB"
+            self.saved_mon_enabled = True
+            self.saved_mon_vol = 70.0
+            self.saved_filt_enabled = True
+            self.saved_filt_low = 100
+            self.saved_filt_high = 3200
+            self.saved_filt_preset = "Dig 3.1k"
+
+
 
     def _save_config(self):
         try:
@@ -998,6 +1215,13 @@ class GenesisG11App:
                 "preamp_on": bool(self.preamp_var.get()),
                 "att_on": bool(self.att_var.get()),
                 "rx2_on": bool(self.rx2_var.get()),
+                "mode": str(self.mode_var.get()),
+                "mon_enabled": bool(self.mon_enabled_var.get()),
+                "mon_vol": float(self.mon_vol_var.get()),
+                "rx_filt_enabled": bool(self.rx_filt_enabled_var.get()),
+                "rx_filt_low": int(self.rx_filt_low_var.get()),
+                "rx_filt_high": int(self.rx_filt_high_var.get()),
+                "rx_filt_preset": str(self.rx_filt_preset_var.get()),
                 "band_power_offsets": {
                     str(k): float(v) for k, v in self.band_power_offsets.items()
                 },
@@ -1037,7 +1261,93 @@ class GenesisG11App:
             self.bridge.rx_gain = float(self.rx_gain_var.get())
             self.bridge.rx_phase_deg = float(self.rx_phase_var.get())
         self._save_config()
+        
+    def set_mode(self, mode_str):
+        mode = mode_str.upper()
+        if mode not in ("USB", "LSB"):
+            return
+        self.mode_var.set(mode)
+        if self.bridge is not None:
+            self.bridge.mode = mode
+        self._update_mode_ui()
+        self._save_config()
 
+    def _update_mode_ui(self):
+        mode = self.mode_var.get()
+        if hasattr(self, "usb_btn"):
+            self.usb_btn.config(
+                relief=tk.SUNKEN if mode == "USB" else tk.RAISED,
+                bg="#cce5ff" if mode == "USB" else "#e0e0e0",
+            )
+            self.lsb_btn.config(
+                relief=tk.SUNKEN if mode == "LSB" else tk.RAISED,
+                bg="#cce5ff" if mode == "LSB" else "#e0e0e0",
+            )
+        if hasattr(self, "pb_rect") and hasattr(self, "spec_canvas"):
+            x_lo = self.wf_w // 2
+            if mode == "LSB":
+                # LSB passband: dial-3kHz .. dial -> +2kHz .. +5kHz above LO
+                x0 = int(round(x_lo + (2000.0 / 48000.0) * self.wf_w))
+                x1 = int(round(x_lo + (5000.0 / 48000.0) * self.wf_w))
+            else:
+                # USB passband: dial .. dial+3kHz -> +5kHz .. +8kHz above LO
+                x0 = int(round(x_lo + (5000.0 / 48000.0) * self.wf_w))
+                x1 = int(round(x_lo + (8000.0 / 48000.0) * self.wf_w))
+            self.spec_canvas.coords(self.pb_rect, x0, 0, x1, self.spec_h)
+        self._update_passband_overlay()
+
+    def _on_monitor_toggle(self):
+        if self.mon_enabled_var.get():
+            self.rx_monitor.volume_pct = int(self.mon_vol_var.get())
+            self.rx_monitor.muted_for_tx = self.is_transmitting
+            self.rx_monitor.start()
+        else:
+            self.rx_monitor.stop()
+        self._save_config()
+
+    def _on_monitor_vol_change(self, val):
+        self.rx_monitor.set_volume(float(val))
+        self._save_config()
+        
+    def _select_rx_filter_preset(self, label, low_hz, high_hz):
+        self.rx_filt_preset_var.set(label)
+        self.rx_filt_low_var.set(low_hz)
+        self.rx_filt_high_var.set(high_hz)
+        self.rx_filt_enabled_var.set(True)
+        self._apply_rx_filter()
+
+    def _on_rx_filter_manual(self):
+        self.rx_filt_preset_var.set("Custom")
+        self._apply_rx_filter()
+
+    def _apply_rx_filter(self):
+        try:
+            low = int(self.rx_filt_low_var.get())
+            high = int(self.rx_filt_high_var.get())
+        except (ValueError, tk.TclError):
+            return
+
+        # Keep at least 50 Hz passband width
+        if high < low + 50:
+            high = low + 50
+            self.rx_filt_high_var.set(high)
+
+        self._update_rx_filter_ui()
+        if self.bridge is not None:
+            self.bridge.set_rx_filter(low, high, enabled=self.rx_filt_enabled_var.get())
+        self._update_passband_overlay()
+
+    def _update_rx_filter_ui(self):
+        active_preset = self.rx_filt_preset_var.get()
+        enabled = self.rx_filt_enabled_var.get()
+        for label, btn in self.af_preset_buttons.items():
+            if enabled and label == active_preset:
+                btn.config(bg="#1a5fb4", fg="white", activebackground="#1a5fb4")
+            else:
+                btn.config(bg="#e0e0e0", fg="black", activebackground="#d0d0d0")
+                
+
+        
 
 if __name__ == "__main__":
     root = tk.Tk()

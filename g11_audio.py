@@ -1,14 +1,53 @@
 from collections import deque
+from contextlib import contextmanager
 import os
 import queue
 import subprocess
+import threading
 import numpy as np
-from scipy.signal import lfilter
+from scipy.signal import lfilter, firwin
 import sounddevice as sd
 
 
+@contextmanager
+def _pulse_env(sink=None, source=None):
+    """Temporarily binds PULSE_SINK / PULSE_SOURCE only while opening a stream."""
+    old_sink = os.environ.get("PULSE_SINK")
+    old_source = os.environ.get("PULSE_SOURCE")
+    try:
+        if sink is not None:
+            os.environ["PULSE_SINK"] = sink
+        if source is not None:
+            os.environ["PULSE_SOURCE"] = source
+        yield
+    finally:
+        if old_sink is None:
+            os.environ.pop("PULSE_SINK", None)
+        else:
+            os.environ["PULSE_SINK"] = old_sink
+
+        if old_source is None:
+            os.environ.pop("PULSE_SOURCE", None)
+        else:
+            os.environ["PULSE_SOURCE"] = old_source
+
+
+def enforce_pipewire_quantum(quantum=2048):
+    """Locks PipeWire quantum so browsers/apps cannot force low-latency glitches."""
+    try:
+        subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(quantum)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
 def ensure_virtual_sinks():
-    """Creates G11_RX, WSJTX_TX, and G11_RX_Mic virtual audio devices."""
+    """Creates isolated 48kHz G11_RX, WSJTX_TX, and G11_RX_Mic virtual devices."""
+    enforce_pipewire_quantum(2048)
+
     try:
         existing_sinks = subprocess.check_output(
             ["pactl", "list", "short", "sinks"], text=True, stderr=subprocess.DEVNULL
@@ -32,12 +71,14 @@ def ensure_virtual_sinks():
                         "load-module",
                         "module-null-sink",
                         f"sink_name={sink_name}",
-                        f"sink_properties=device.description={desc}",
+                        "rate=48000",
+                        "channels=1",
+                        f"sink_properties=device.description={desc} node.dont-fallback=true session.suspend-on-idle=false",
                     ],
                     check=True,
                     stdout=subprocess.DEVNULL,
                 )
-                print(f"Created virtual audio sink: {sink_name}")
+                print(f"Created isolated virtual sink: {sink_name}")
             except Exception as e:
                 print(f"Failed to create {sink_name}: {e}")
 
@@ -50,14 +91,111 @@ def ensure_virtual_sinks():
                     "module-remap-source",
                     "master=G11_RX.monitor",
                     "source_name=G11_RX_Mic",
-                    "source_properties=device.description=G11_RX_Mic",
+                    "rate=48000",
+                    "channels=1",
+                    "source_properties=device.description=G11_RX_Mic node.dont-fallback=true",
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-            print("Created virtual audio input source: G11_RX_Mic")
+            print("Created isolated virtual input source: G11_RX_Mic")
         except Exception as e:
             print(f"Failed to create G11_RX_Mic: {e}")
+            print(f"Failed to create G11_RX_Mic: {e}")
+
+class RXMonitorLoopback:
+    """Routes G11_RX.monitor -> Pi headphone jack via PulseAudio/PipeWire module-loopback."""
+
+    def __init__(self, target_sink="alsa_output.platform-fe00b840.mailbox.stereo-fallback"):
+        self.target_sink = target_sink
+        self.module_id = None
+        self.enabled = False
+        self.muted_for_tx = False
+        self.volume_pct = 70
+
+    def _find_headphone_sink(self):
+        try:
+            out = subprocess.check_output(
+                ["pactl", "list", "short", "sinks"], text=True, stderr=subprocess.DEVNULL
+            )
+            for line in out.splitlines():
+                if self.target_sink in line:
+                    return self.target_sink
+            for line in out.splitlines():
+                if "stereo-fallback" in line or "analog-stereo" in line:
+                    parts = line.split()
+                    if len(parts) >= 2 and "Speed_Dragon" not in parts[1]:
+                        return parts[1]
+        except Exception:
+            pass
+        return self.target_sink
+
+    def start(self):
+        self.stop()
+        sink = self._find_headphone_sink()
+        try:
+            out = subprocess.check_output(
+                [
+                    "pactl",
+                    "load-module",
+                    "module-loopback",
+                    "source=G11_RX.monitor",
+                    f"sink={sink}",
+                    "latency_msec=180",
+                    "max_latency_msec=250",
+                    "adjust_time=2",
+                    "sink_dont_move=true",
+                    "source_dont_move=true",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            self.module_id = out
+            self.enabled = True
+            self.set_volume(self.volume_pct)
+            self.set_tx_mute(self.muted_for_tx)
+            print(f"RX Headphone Monitor started -> {sink} (mod {self.module_id})")
+        except Exception as e:
+            print(f"RX Monitor start failed: {e}")
+            self.module_id = None
+            self.enabled = False
+
+    def stop(self):
+        if self.module_id is not None:
+            try:
+                subprocess.run(
+                    ["pactl", "unload-module", str(self.module_id)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+            self.module_id = None
+        self.enabled = False
+
+    def set_volume(self, pct):
+        self.volume_pct = int(max(0, min(100, pct)))
+        if self.enabled:
+            try:
+                subprocess.run(
+                    ["pactl", "set-sink-volume", self._find_headphone_sink(), f"{self.volume_pct}%"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
+    def set_tx_mute(self, mute):
+        self.muted_for_tx = bool(mute)
+        if self.enabled:
+            try:
+                subprocess.run(
+                    ["pactl", "set-sink-mute", self._find_headphone_sink(), "1" if mute else "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
 
 
 class IQAudioEngine:
@@ -163,6 +301,44 @@ class RealTimeHilbert:
         self.zi_delay = delayed[-self.delay :]
         return delayed[: len(x)], hilb
 
+class AudioPassbandFilter:
+    """Real-time variable FIR audio passband filter (48 kHz)."""
+
+    def __init__(self, sample_rate=48000.0, num_taps=385):
+        self.fs = sample_rate
+        self.num_taps = num_taps  # 385 taps gives sharp skirts for CW on RPi
+        self._lock = threading.Lock()
+        self.taps = np.zeros(num_taps, dtype=np.float64)
+        self.zi = np.zeros(num_taps - 1, dtype=np.float64)
+        self.enabled = True
+        self.low_hz = 250.0
+        self.high_hz = 2800.0
+        self.set_passband(self.low_hz, self.high_hz)
+
+    def set_passband(self, low_hz: float, high_hz: float, enabled: bool = True):
+        nyq = 0.5 * self.fs
+        low = max(50.0, min(float(low_hz), nyq - 100.0))
+        high = max(low + 50.0, min(float(high_hz), nyq - 50.0))
+        new_taps = firwin(
+            self.num_taps,
+            [low / nyq, high / nyq],
+            pass_zero=False,
+            window="hamming",
+        )
+        with self._lock:
+            self.low_hz = low
+            self.high_hz = high
+            self.enabled = enabled
+            self.taps = new_taps
+            self.zi = np.zeros(self.num_taps - 1, dtype=np.float64)
+
+    def process(self, audio: np.ndarray) -> np.ndarray:
+        with self._lock:
+            if not self.enabled:
+                return audio
+            filtered, self.zi = lfilter(self.taps, [1.0], audio, zi=self.zi)
+            return filtered
+
 
 class WSJTXAudioBridge:
     """Bridges StarTech I/Q <-> PipeWire/PulseAudio virtual sinks & FFT tap."""
@@ -171,11 +347,14 @@ class WSJTXAudioBridge:
         self.startech_idx = startech_idx
         self.hilb_i = RealTimeHilbert(127)
         self.hilb_q = RealTimeHilbert(127)
+        self.rx_filter = AudioPassbandFilter(sample_rate=48000.0, num_taps=385)
         self.rx_in = None
         self.rx_out = None
         self.tx_in = None
         self.tx_out = None
         self.running = False
+        self.mode = "USB"  # "USB" or "LSB"
+        self._lock = threading.RLock()
 
         # Live I/Q Image Null Parameters
         self.rx_gain = 1.000
@@ -184,13 +363,13 @@ class WSJTXAudioBridge:
         self.tx_phase_deg = 0.0
         
         # +5 kHz IF offset to avoid 0 Hz DC/1/f noise and 1 kHz USB frame spurs
-        self.if_offset_hz = 5000.0
+        self.if_offset_hz =  5000.0
         self._rx_nco_phase = 0.0
         self._tx_nco_phase = 0.0
 
 
         # Non-blocking 2048-sample complex I/Q buffer for GUI Panadapter/Waterfall
-        self.fft_size = 2048
+        self.fft_size = 1024
         self.fft_window = np.hanning(self.fft_size)
         self.fft_win_sum = np.sum(self.fft_window)
         self.fft_deque = deque(maxlen=2)
@@ -250,7 +429,8 @@ class WSJTXAudioBridge:
         if in_idx is None:
             raise RuntimeError("No 2-channel stereo USB I/Q input device found")
 
-        rx_queue = queue.Queue(maxsize=16)
+        rx_queue = queue.Queue(maxsize=12)
+        rx_primed = [False]
 
         def rx_in_cb(indata, frames, time_info, status):
             i_sig = indata[:, 0].astype(np.float64)
@@ -283,48 +463,82 @@ class WSJTXAudioBridge:
 
             i_del, _ = self.hilb_i.process(i_demod)
             _, q_90 = self.hilb_q.process(q_demod)
-            # Upper Sideband demodulation with 12x sensitivity gain
-            usb_mono = np.clip(12.0 * (i_del + q_90), -1.0, 1.0).astype(np.float32)
-
+            
+            # USB = I + Q_90 (dial .. dial+3kHz), LSB = I - Q_90 (dial-3kHz .. dial)
+            demod = (i_del - q_90) if self.mode == "LSB" else (i_del + q_90)
+            demod = self.rx_filter.process(demod)
+            usb_mono = np.clip(12.0 * demod, -1.0, 1.0).astype(np.float32)
+            
+            if rx_queue.full():
+                try:
+                    rx_queue.get_nowait()
+                except queue.Empty:
+                    pass
             try:
+                # Keep rx_queue parked at target depth (6) via 1-sample slip
+                q_len = rx_queue.qsize()
+                if q_len < 4 and len(usb_mono) > 1:
+                    # StarTech slightly slower than output: duplicate 1 sample
+                    usb_mono = np.append(usb_mono, usb_mono[-1])
+                elif q_len > 8 and len(usb_mono) > 1:
+                    # StarTech slightly faster than output: drop 1 sample
+                    usb_mono = usb_mono[:-1]
                 rx_queue.put_nowait(usb_mono.reshape(-1, 1))
             except queue.Full:
                 pass
 
+
+        out_buf = np.empty(0, dtype=np.float32)
+
         def rx_out_cb(outdata, frames, time_info, status):
-            try:
-                chunk = rx_queue.get_nowait()
-                if len(chunk) == frames:
-                    outdata[:] = chunk
-                else:
+            nonlocal out_buf
+            if not rx_primed[0]:
+                if rx_queue.qsize() < 6:
                     outdata.fill(0)
-            except queue.Empty:
+                    return
+                rx_primed[0] = True
+
+            while len(out_buf) < frames:
+                try:
+                    chunk = rx_queue.get_nowait().ravel()
+                    out_buf = np.concatenate((out_buf, chunk))
+                except queue.Empty:
+                    break
+
+            if len(out_buf) >= frames:
+                outdata[:, 0] = out_buf[:frames]
+                out_buf = out_buf[frames:]
+            else:
                 outdata.fill(0)
+
 
         os.environ["PULSE_SINK"] = "G11_RX"
         self.rx_out = sd.OutputStream(
-            samplerate=48000,
-            device="pulse",
-            channels=1,
-            dtype="float32",
-            blocksize=2048,
-            latency="high",
-            callback=rx_out_cb,
+          samplerate=48000,
+          device="pulse",
+          channels=1,
+          dtype="float32",
+          blocksize=1024,
+          callback=rx_out_cb,
         )
         self.rx_out.start()
-
+        
         self.rx_in = sd.InputStream(
-            samplerate=48000,
-            device=in_idx,
-            channels=2,
-            dtype="float32",
-            blocksize=2048,
-            latency="high",
-            callback=rx_in_cb,
+          samplerate=48000,
+          device=in_idx,
+          channels=2,
+          dtype="float32",
+          blocksize=1024,
+          callback=rx_in_cb,
         )
         self.rx_in.start()
         self.running = True
         print(f"RX Bridge running: StarTech In ({in_idx}) -> G11_RX")
+        
+
+    def set_rx_filter(self, low_hz: float, high_hz: float, enabled: bool = True):
+        self.rx_filter.set_passband(low_hz, high_hz, enabled)
+
 
     def stop(self):
         self.running = False
@@ -351,20 +565,20 @@ class WSJTXAudioBridge:
             mono = indata[:, 0].astype(np.float64)
             i_sig, q_sig = self.tx_hilb.process(mono)
 
-            # Baseband USB complex signal (Q inverted for G11 TX mixer)
-            q_usb = -q_sig
+            # USB uses -q_sig, LSB uses +q_sig for G11 TX mixer polarity
+            q_mod = q_sig if self.mode == "LSB" else -q_sig
             if self.if_offset_hz != 0.0:
                 n = np.arange(frames, dtype=np.float64)
-                step = -2.0 * np.pi * self.if_offset_hz / 48000.0
+                step = 2.0 * np.pi * self.if_offset_hz / 48000.0
                 phases = self._tx_nco_phase + step * n
                 self._tx_nco_phase = float((phases[-1] + step) % (2.0 * np.pi))
-                # Shift up by +5 kHz (note Q axis is inverted for G11 TX mixer)
-                iq_tx = (i_sig - 1j * q_usb) * np.exp(1j * phases)
+                iq_tx = (i_sig - 1j * q_mod) * np.exp(1j * phases)
                 i_out = iq_tx.real
                 q_out = -iq_tx.imag
             else:
                 i_out = i_sig
-                q_out = q_usb
+                q_out = q_mod
+
 
             # Apply TX I/Q gain and phase balance
             phi = np.deg2rad(self.tx_phase_deg)
