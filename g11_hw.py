@@ -78,24 +78,22 @@ HS_DIV_VALUES = (11, 9, 7, 6, 5, 4)
 
 BAND_FILTERS = (
     (0, "160m", 1.5e6, 2.5e6),
-    (1, "80m", 3.0e6, 4.5e6),
-    (2, "60/40m", 4.5e6, 8.0e6),
+    (1, "80m", 2.5e6, 4.7e6),
+    (2, "60/40m", 4.7e6, 8.0e6),
     (3, "30m", 8.0e6, 12.0e6),
-    (4, "20m", 12.0e6, 16.0e6),
-    (5, "17/15m", 16.0e6, 23.0e6),
-    (6, "12/10m", 23.0e6, 35.0e6),
-    (7, "6m", 45.0e6, 60.0e6),
+    (4, "20/17m", 12.0e6, 19.0e6),
+    (5, "15/12/10m", 19.0e6, 34.0e6),
+    (6, "6m", 34.0e6, 59.0e6),
 )
 
 DEFAULT_BAND_POWER_OFFSETS = {
     0: 2.68,  # 160m
-    1: 2.68,  # 80m
-    2: 2.21,  # 60/40m
+    1: 2.21,  # 80m
+    2: 2.68,  # 60/40m
     3: 2.68,  # 30m
-    4: 2.68,  # 20m
-    5: 2.68,  # 17/15m
-    6: 2.68,  # 12/10m
-    7: 2.68,  # 6m
+    4: 2.68,  # 20/17m
+    5: 2.68,  # 15/12/10m
+    6: 2.68,  # 6m
 }
 
 
@@ -140,7 +138,7 @@ def get_filter_for_freq(rf_hz):
     for idx, name, f_min, f_max in BAND_FILTERS:
         if f_min <= rf_hz <= f_max:
             return idx, name
-    return 0, "160m"
+    return 1, "160m"
 
 
 def calc_si570_registers(target_rf_hz, xtal_freq_hz=114285000.0):
@@ -239,6 +237,8 @@ def init_g11(dev):
         ("RF_OFF  ", 0),
         ("K_MODE  ", 1),
         ("READ_CFG", 0),
+        ("AF_ON   ", 0),
+        ("AF_OFF  ", 0)
     ):
         send_hid_cmd(dev, cmd, val=val)
         time.sleep(0.03)
@@ -268,6 +268,13 @@ def set_preamp(dev, on):
     send_hid_cmd(dev, cmd, val=1 if on else 0)
     print(f"Sent {cmd.strip()}")
 
+def set_afamp(dev, on):
+    """Enables or disables the G11 AF amplifier (AF_ON / AF_OFF)."""
+    if dev is None:
+        return
+    cmd = "AF_ON   " if on else "AF_OFF  "
+    send_hid_cmd(dev, cmd, val=1 if on else 0)
+    print(f"Sent {cmd.strip()}")
 
 def set_attenuator(dev, on):
     """Enables or disables the G11 input attenuator (ATT_ON / ATT_OFF)."""

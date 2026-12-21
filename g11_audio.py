@@ -5,7 +5,7 @@ import queue
 import subprocess
 import threading
 import numpy as np
-from scipy.signal import lfilter, firwin
+from scipy.signal import lfilter, firwin, butter, sosfilt_zi
 import sounddevice as sd
 
 
@@ -356,17 +356,26 @@ class WSJTXAudioBridge:
         self.mode = "USB"  # "USB" or "LSB"
         self._lock = threading.RLock()
 
-        # Live I/Q Image Null Parameters
+        # Live I/Q Image Null & Audio Gain Parameters
         self.rx_gain = 1.000
         self.rx_phase_deg = 0.0
+        self.rx_audio_gain = 12.0
         self.tx_gain = 1.000
         self.tx_phase_deg = 0.0
+        
+        # Raw ADC Headroom / Clipping Telemetry
+        self.adc_peak = 0.0
+        self.adc_clip_hold = 0
         
         # +5 kHz IF offset to avoid 0 Hz DC/1/f noise and 1 kHz USB frame spurs
         self.if_offset_hz =  5000.0
         self._rx_nco_phase = 0.0
         self._tx_nco_phase = 0.0
 
+        # AM demodulator variables
+        self._am_sos = butter(5, 4500.0, btype="low", fs=48000.0, output="sos")
+        self._am_zi = sosfilt_zi(self._am_sos) * 0j  # Complex filter state!
+        self._am_dc = 0.0  # Running DC carrier level tracker
 
         # Non-blocking 2048-sample complex I/Q buffer for GUI Panadapter/Waterfall
         self.fft_size = 1024
@@ -433,8 +442,18 @@ class WSJTXAudioBridge:
         rx_primed = [False]
 
         def rx_in_cb(indata, frames, time_info, status):
+            
+            # Measure raw StarTech ADC peak before DC removal/filtering
+            block_peak = float(np.max(np.abs(indata)))
+            if block_peak >= 0.985:
+                self.adc_clip_hold = 40  # Hold clip flag ~0.85s
+            elif self.adc_clip_hold > 0:
+                self.adc_clip_hold -= 1
+            self.adc_peak = max(block_peak, self.adc_peak * 0.88)
+            
             i_sig = indata[:, 0].astype(np.float64)
             q_sig = indata[:, 1].astype(np.float64)
+            
             # Remove Zero-IF DC offset spike
             i_sig -= np.mean(i_sig)
             q_sig -= np.mean(q_sig)
@@ -467,7 +486,7 @@ class WSJTXAudioBridge:
             # USB = I + Q_90 (dial .. dial+3kHz), LSB = I - Q_90 (dial-3kHz .. dial)
             demod = (i_del - q_90) if self.mode == "LSB" else (i_del + q_90)
             demod = self.rx_filter.process(demod)
-            usb_mono = np.clip(12.0 * demod, -1.0, 1.0).astype(np.float32)
+            usb_mono = np.clip(self.rx_audio_gain * demod, -1.0, 1.0).astype(np.float32)
             
             if rx_queue.full():
                 try:
@@ -554,13 +573,19 @@ class WSJTXAudioBridge:
         self.tx_in = None
         self.tx_out = None
 
-    def start_tx_bridge(self, drive_pct=15.0):
+    def start_tx_bridge(self, drive_pct=15.0, tx_dev_idx=None):
         """Routes WSJTX_TX.monitor (mono) -> Hilbert I/Q -> StarTech Line-Out."""
         self.stop_tx_bridge()
         self.tx_hilb = RealTimeHilbert(127)
         tx_queue = queue.Queue(maxsize=16)
         self._tx_nco_phase = 0.0
-
+        
+        out_idx = tx_dev_idx
+        if out_idx is None:
+            out_idx = self.find_device("CX31993", is_input=False, min_ch=2)
+        if out_idx is None:
+            out_idx = self.startech_idx
+        
         def tx_in_cb(indata, frames, time_info, status):
             mono = indata[:, 0].astype(np.float64)
             i_sig, q_sig = self.tx_hilb.process(mono)
@@ -607,7 +632,7 @@ class WSJTXAudioBridge:
 
         self.tx_out = sd.OutputStream(
             samplerate=48000,
-            device=self.startech_idx,
+            device=out_idx,
             channels=2,
             dtype="int16",
             blocksize=2048,

@@ -45,6 +45,11 @@ pip install numpy scipy sounddevice
 ```
 
 *(Ensure `python3-tk` and `pulseaudio-utils` / `pipewire-pulse` are installed via `apt`.)*
+sudo apt update
+sudo apt install -y pipewire pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils libasound2-plugins
+sudo apt install pavucontrol
+systemctl --user enable --now pipewire pipewire-pulse wireplumber
+
 
 ## USB Permissions (`udev` rule)
 
@@ -71,3 +76,6 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 3. **Fldigi Settings**:
    * **Rig Control → Hamlib**: `Hamlib NET rigctl` | **Device**: `127.0.0.1:4532` | **PTT via Hamlib command** checked
    * **Soundcard → Devices**: Select **PulseAudio** (route Capture to `Monitor of G11_RX_Audio` and Playback to `WSJTX_TX_Audio` via `pavucontrol` if needed)
+
+4. ** WS suite download:
+   sudo dpkg -i <your-ws-package-name>.deb
