@@ -99,13 +99,27 @@ DEFAULT_BAND_POWER_OFFSETS = {
 
 class G11ReaderThread(threading.Thread):
 
-    def __init__(self, dev):
+    def __init__(self, dev, on_hw_ptt=None):
         super().__init__(daemon=True)
         self.dev = dev
+        self.on_hw_ptt = on_hw_ptt
         self.running = True
         self.last_rx_time = time.time()
         self.adc_fwd = 0
         self.adc_ref = 0
+        self.hw_ptt_active = False
+
+    def _update_hw_ptt(self, active):
+        if active != self.hw_ptt_active:
+            self.hw_ptt_active = active
+            if VERBOSE_USB: 
+                print(f"[{_ts()}] HW PTT STATE CHANGED -> {active}")
+            if self.on_hw_ptt is not None:
+                try:
+                    self.on_hw_ptt(active)
+                except Exception as e:
+                    print(f"[{_ts()}] HW PTT CALLBACK ERROR: {e}")
+
 
     def run(self):
         print(f"[{_ts()}] Reader thread started")
@@ -116,12 +130,21 @@ class G11ReaderThread(threading.Thread):
                 if data:
                     self.last_rx_time = time.time()
                     cmd = bytes(data[:8]).decode("ascii", errors="ignore").strip()
+
                     if cmd == "PWR_SWR" and len(data) >= 44:
                         self.adc_fwd = int.from_bytes(bytes(data[40:42]), "little")
                         self.adc_ref = int.from_bytes(bytes(data[42:44]), "little")
+                        
                         if VERBOSE_USB and time.time() - last_pwr_print >= 0.25:
                             print(f"[{_ts()}] PWR_SWR full[8..64]: {list(data[8:64])}")
                             last_pwr_print = time.time()
+
+                    elif cmd in ("TX_ON", "DOT_ON"):
+                        self._update_hw_ptt(True)
+
+                    elif cmd in ("TX_OFF", "DOT_OFF"):
+                        self._update_hw_ptt(False)
+
                     elif cmd and VERBOSE_USB:
                         print(f"[{_ts()}] USB IN  <- '{cmd}' {list(data[:16])}")
             except Exception as e:
@@ -132,6 +155,7 @@ class G11ReaderThread(threading.Thread):
 
     def stop(self):
         self.running = False
+    
 
 
 def get_filter_for_freq(rf_hz):
@@ -235,7 +259,7 @@ def init_g11(dev):
         ("TRV_OFF ", 0),
         ("ATT_OFF ", 0),
         ("RF_OFF  ", 0),
-        ("K_MODE  ", 1),
+        ("K_MODE  ", 4),  #  0 = straight Key;  1 = iambic
         ("READ_CFG", 0),
         ("AF_ON   ", 0),
         ("AF_OFF  ", 0)

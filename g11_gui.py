@@ -483,15 +483,8 @@ class GenesisG11App:
 
         # Row 3: Pi Headphone Monitor Volume + CW WPM Spinbox
         ph_row = tk.Frame(gain_frame)
-        ph_row.pack(fill="x", pady=1)
-        tk.Label(
-            ph_row,
-            text="Phones:",
-            width=10,
-            anchor="w",
-        ).pack(side=tk.LEFT)
-
-        tk.Label(ph_row, text="WPM:").pack(side=tk.LEFT, padx=(2, 2))
+        ph_row.pack(fill="x", pady=1)       
+        tk.Label(ph_row, text="Keyer WPM:").pack(side=tk.LEFT, padx=(2, 2))
         self.wpm_spin = tk.Spinbox(
             ph_row,
             from_=8,
@@ -514,7 +507,14 @@ class GenesisG11App:
             resolution=1,
             command=self._on_monitor_vol_change,
         ).pack(side=tk.RIGHT)
+        
 
+        tk.Label(
+            ph_row,
+            text="Volume:",
+            width=10,
+            anchor="w",
+        ).pack(side=tk.RIGHT)
 
         # --- RIGHT BLOCK: Raspberry Pi Telemetry ---
         sys_frame = tk.LabelFrame(
@@ -1229,7 +1229,10 @@ class GenesisG11App:
              self.tune_drive_var.get(),
          )
          time.sleep(0.03)
-         self.rx_monitor.set_tx_mute(True) 
+         if getattr(self, "_unmute_after_id", None) is not None:
+            self.root.after_cancel(self._unmute_after_id)
+            self._unmute_after_id = None
+         self.rx_monitor.set_tx_mute(True)
          hw.set_ptt(self.device, True)
          self.is_transmitting = True
          self.ptt_btn.config(text="UNKEY TX (STOP)", bg="#ffcccc")
@@ -1248,6 +1251,9 @@ class GenesisG11App:
             return
         try:
             self.is_transmitting = True
+            if getattr(self, "_unmute_after_id", None) is not None:
+                self.root.after_cancel(self._unmute_after_id)
+                self._unmute_after_id = None
             self.rx_monitor.set_tx_mute(True)
             self.ptt_btn.config(text="UNKEY TX (STOP)", bg="#ffcccc")
             self.tx_badge.config(text=f"VOICE TX ({self.mode_var.get()})", bg="#cc2222")
@@ -1259,9 +1265,9 @@ class GenesisG11App:
 
             dev_idx = self.audio_devices.get(self.audio_var.get())
             if self.bridge is not None:
-                self.bridge.start_voice_bridge(
+                self.bridge.start_tx_bridge(
                     drive_pct=self.voice_drive_var.get(),
-                    tx_dev_idx=dev_idx,
+                    voice_mode=True,
                     mic_gain=self.mic_gain_var.get(),
                 )
             hw.set_ptt(self.device, True)    
@@ -1271,27 +1277,45 @@ class GenesisG11App:
             traceback.print_exc()
             self.stop_tx()
             self.audio_status.config(text=f"Voice TX Err: {e}", fg="#cc3333")
-    
+            
+    def _schedule_rx_unmute(self, delay_ms=250):
+        if getattr(self, "_unmute_after_id", None) is not None:
+            try:
+                self.root.after_cancel(self._unmute_after_id)
+            except Exception:
+                pass
+        self._unmute_after_id = self.root.after(delay_ms, self._do_rx_unmute)
+
+    def _do_rx_unmute(self):
+        self._unmute_after_id = None
+        if not self.is_transmitting:
+            self.rx_monitor.set_tx_mute(False)
+
     def stop_tx(self):
-        self._ptt_cooldown_until = time.time() + 0.4
-        self._hw_voice_active = False
-        if self.tx_timeout_id is not None:
-            self.root.after_cancel(self.tx_timeout_id)
+        self.is_transmitting = False
+        if getattr(self, "tx_timeout_id", None) is not None:
+            try:
+                self.root.after_cancel(self.tx_timeout_id)
+            except Exception:
+                pass
             self.tx_timeout_id = None
         if self.device is not None:
             try:
                 hw.set_ptt(self.device, False)
-                self.rx_monitor.set_tx_mute(False)
             except Exception:
                 pass
-        time.sleep(0.02)
-        self.audio.stop()
         if self.bridge is not None:
             self.bridge.stop_tx_bridge()
-        self.is_transmitting = False
-        self.ptt_btn.config(text="KEY TX (Tune Tone)", bg="#e0e0e0")
-        self.tx_badge.config(text="RX STANDBY", bg="#555555")
-        self.audio_status.config(text="TX unkeyed cleanly", fg="#333333")
+        self._schedule_rx_unmute(250)
+        if hasattr(self, "tx_badge"):
+            self.tx_badge.config(text="RX STANDBY", bg="#555555")
+        if hasattr(self, "ptt_btn"):
+            self.ptt_btn.config(text="KEY TX (VOICE / TUNE)", bg="#e0e0e0")
+        if hasattr(self, "audio_status"):
+            self.audio_status.config(
+                text="Audio Bridge Active (RX -> G11_RX)",
+                fg="#2e7d32",
+            )
 
     # --- Filter, Frequency & USB Handlers ---
     def _refresh_filter_ui(self):
@@ -1480,27 +1504,30 @@ class GenesisG11App:
         self.freq_var.set(f"{hz / 1e6:.6f}")
         self.apply_frequency()
 
-    def _cat_set_ptt(self, ptt_on):
-        if ptt_on and not self.is_transmitting:
-            if self.device is None:
-                return
-            try:
-                if self.bridge is not None:
-                    self._on_iq_bal_change()
-                    self._end_audio_test()
-                    tx_idx = self.audio_devices.get(self.audio_var.get())
-                    self.bridge.start_tx_bridge(drive_pct=self.dig_drive_var.get(), tx_dev_idx=tx_idx)
-                time.sleep(0.03)
-                self.rx_monitor.set_tx_mute(True) 
-                hw.set_ptt(self.device, True)
-                self.is_transmitting = True
-                self.tx_badge.config(text="WSJT-X TX", bg="#cc2222")
-                self.tx_timeout_id = self.root.after(20000, self.stop_tx)
-            except Exception as e:
-                self.stop_tx()
-                self.audio_status.config(text=f"WSJT-X TX Err: {e}", fg="#cc3333")
-        elif not ptt_on and self.is_transmitting:
+    def _cat_set_ptt(self, tx_on):
+        if self.device is None:
+            return
+        tx_state = bool(tx_on)
+        if tx_state:
+            self.is_transmitting = True
+            if getattr(self, "_unmute_after_id", None) is not None:
+                self.root.after_cancel(self._unmute_after_id)
+                self._unmute_after_id = None
+            self.rx_monitor.set_tx_mute(True)
+            hw.set_ptt(self.device, True)
+            self.tx_badge.config(text="CAT TX ACTIVE", bg="#cc2222")
+            if self.bridge is not None:
+                self.bridge.start_tx_bridge(
+                    drive_pct=self.dig_drive_var.get(),
+                    voice_mode=False,
+                )
+            if getattr(self, "tx_timeout_id", None) is not None:
+                self.root.after_cancel(self.tx_timeout_id)
+            self.tx_timeout_id = self.root.after(300000, self.stop_tx)
+        else:
             self.stop_tx()
+
+
 
     def _on_hw_ptt_event(self, tx_on):
         self.root.after(0, lambda: self._handle_hw_ptt(tx_on))
@@ -1517,17 +1544,34 @@ class GenesisG11App:
             if getattr(self, "_hw_voice_active", False):
                 self._hw_voice_active = False
                 self.stop_tx()
-
+                
     def _on_gpio_ptt_press(self):
+        self.root.after(0, self._handle_gpio_ptt_press)
+
+    def _handle_gpio_ptt_press(self):
         if self.mode_var.get().upper() in ("USB", "LSB") and self.mic_ptt_enabled_var.get():
             if not self.is_transmitting:
                 self._hw_voice_active = True
                 self.start_voice_tx()
+                self.root.after(25, self._poll_voice_ptt)
 
     def _on_gpio_ptt_release(self):
+        self.root.after(0, self._handle_gpio_ptt_release)
+
+    def _handle_gpio_ptt_release(self):
         if getattr(self, "_hw_voice_active", False):
             self._hw_voice_active = False
             self.stop_tx()
+
+    def _poll_voice_ptt(self):
+        if not getattr(self, "_hw_voice_active", False) or not self.is_transmitting:
+            return
+        if getattr(self, "gpio_ptt", None) is not None and not self.gpio_ptt.is_pressed:
+            self._hw_voice_active = False
+            self.stop_tx()
+            return
+        self.root.after(25, self._poll_voice_ptt)
+
 
     def _on_cw_key_edge(self, key_down):
         if self.bridge is not None and getattr(self.bridge, "cw_gen", None) is not None:

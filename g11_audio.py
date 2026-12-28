@@ -627,81 +627,13 @@ class WSJTXAudioBridge:
         voice_mode=False,
         mic_gain=1.0,
     ):
-        """Routes either WSJTX_TX.monitor or CX31993 Mic -> Hilbert I/Q -> StarTech."""
-        self.stop_tx_bridge()
-        self.tx_hilb = RealTimeHilbert(127)
-        self.voice_proc = VoiceProcessor(48000) if voice_mode else None
-        self.mic_gain = float(mic_gain)
+        """Pre-warmed unified TX modulator: parecord -> Hilbert I/Q -> aplay (StarTech ALSA)."""
         self.tx_drive_pct = float(drive_pct)
-        tx_queue = queue.Queue(maxsize=16)
-        self._tx_nco_phase = 0.0
-
-        out_idx = tx_dev_idx
-        if out_idx is None or "CX31993" in sd.query_devices(out_idx)["name"]:
-            out_idx = self.find_device("USB Advance", is_input=False, min_ch=2)
-        if out_idx is None:
-            out_idx = self.find_device("StarTech", is_input=False, min_ch=2)
-        if out_idx is None:
-            out_idx = self.startech_idx
-
-        def tx_in_cb(indata, frames, time_info, status):
-            mono = indata[:, 0].astype(np.float64)
-
-            if self.voice_proc is not None:
-                mono = self.voice_proc.process(mono, mic_gain=self.mic_gain)
-
-            i_sig, q_sig = self.tx_hilb.process(mono)
-
-            # USB uses -q_sig, LSB uses +q_sig for G11 TX mixer polarity
-            q_mod = q_sig if self.mode == "LSB" else -q_sig
-            if self.if_offset_hz != 0.0:
-                n = np.arange(frames, dtype=np.float64)
-                step = 2.0 * np.pi * self.if_offset_hz / 48000.0
-                phases = self._tx_nco_phase + step * n
-                self._tx_nco_phase = float((phases[-1] + step) % (2.0 * np.pi))
-                iq_tx = (i_sig - 1j * q_mod) * np.exp(1j * phases)
-                i_out = iq_tx.real
-                q_out = -iq_tx.imag
-            else:
-                i_out = i_sig
-                q_out = q_mod
-
-            # Apply TX I/Q gain and phase balance
-            phi = np.deg2rad(self.tx_phase_deg)
-            q_bal = (q_out * self.tx_gain) * np.cos(phi) + i_out * np.sin(phi)
-
-            scale = (self.tx_drive_pct / 100.0) * 32767.0
-            iq = np.column_stack((
-                np.clip(scale * i_out, -32767, 32767),
-                np.clip(scale * q_bal, -32767, 32767),
-            )).astype(np.int16)
-            try:
-                tx_queue.put_nowait(iq)
-            except queue.Full:
-                pass
-
-        def tx_out_cb(outdata, frames, time_info, status):
-            try:
-                chunk = tx_queue.get_nowait()
-                if len(chunk) == frames:
-                    outdata[:] = chunk
-                else:
-                    outdata.fill(0)
-            except queue.Empty:
-                outdata.fill(0)
-
-        self.tx_out = sd.OutputStream(
-            samplerate=48000,
-            device=out_idx,
-            channels=2,
-            dtype="int16",
-            blocksize=1024,
-            callback=tx_out_cb,
-        )
-        self.tx_out.start()
+        self.mic_gain = float(mic_gain)
+        self.voice_proc = VoiceProcessor(48000) if voice_mode else None
 
         if voice_mode:
-            cx_source = None
+            src_name = None
             try:
                 out = subprocess.check_output(
                     ["pactl", "list", "short", "sources"],
@@ -710,93 +642,57 @@ class WSJTXAudioBridge:
                 )
                 for line in out.splitlines():
                     if "CX31993" in line and ".monitor" not in line:
-                        cx_source = line.split()[1]
+                        src_name = line.split()[1]
                         break
             except Exception:
                 pass
-
-            if cx_source:
-                os.environ["PULSE_SOURCE"] = cx_source
-                self.tx_in = sd.InputStream(
-                    samplerate=48000,
-                    device="pulse",
-                    channels=1,
-                    dtype="float32",
-                    blocksize=1024,
-                    latency="high",
-                    callback=tx_in_cb,
-                )
-                self.tx_in.start()
-                os.environ.pop("PULSE_SOURCE", None)
-                print(f"SSB Voice TX Modulator Active (Pulse source={cx_source})")
-            else:
+            if not src_name:
                 raise RuntimeError("CX31993 PulseAudio mic source not found")
         else:
-            os.environ["PULSE_SOURCE"] = "WSJTX_TX.monitor"
-            self.tx_in = sd.InputStream(
-                samplerate=48000,
-                device="pulse",
-                channels=1,
-                dtype="float32",
-                blocksize=1024,
-                latency="high",
-                callback=tx_in_cb,
-            )
-            self.tx_in.start()
-            os.environ.pop("PULSE_SOURCE", None)
-            print("WSJT-X TX I/Q Modulator Active")
-    
-    def start_voice_bridge(self, drive_pct=35.0, tx_dev_idx=None, mic_gain=1.5):
-        """Zero-timeout CX31993 Mic (parecord) -> Hilbert I/Q -> StarTech Out."""
-        self.stop_tx_bridge()
+            src_name = "WSJTX_TX.monitor"
+
+        # If worker is already alive on the same source, just open the TX gate!
+        if (
+            getattr(self, "_tx_running", False)
+            and getattr(self, "_tx_src_name", None) == src_name
+            and getattr(self, "_tx_aplay", None) is not None
+            and self._tx_aplay.poll() is None
+            and getattr(self, "_tx_parec", None) is not None
+            and self._tx_parec.poll() is None
+        ):
+            self._tx_nco_phase = 0.0
+            self._tx_gate = True
+            print(f"{'SSB Voice' if voice_mode else 'Digital'} TX Gate Open ({src_name})")
+            return
+
+        # Otherwise cleanly close any previous TX processes and launch fresh ones
+        self._shutdown_tx_procs()
         self.tx_hilb = RealTimeHilbert(127)
-        self.voice_proc = VoiceProcessor(48000)
-        self.mic_gain = float(mic_gain)
-        self.tx_drive_pct = float(drive_pct)
-        self._voice_running = True
-        tx_queue = queue.Queue(maxsize=16)
         self._tx_nco_phase = 0.0
+        self._tx_src_name = src_name
+        self._tx_gate = True
+        self._tx_running = True
 
-        out_idx = tx_dev_idx
-        if out_idx is None or "CX31993" in sd.query_devices(out_idx)["name"]:
-            out_idx = self.find_device("USB Advance", is_input=False, min_ch=2)
-        if out_idx is None:
-            out_idx = self.startech_idx
-
-        def tx_out_cb(outdata, frames, time_info, status):
-            try:
-                chunk = tx_queue.get_nowait()
-                if len(chunk) == frames:
-                    outdata[:] = chunk
-                else:
-                    outdata.fill(0)
-            except queue.Empty:
-                outdata.fill(0)
-
-        self.tx_out = sd.OutputStream(
-            samplerate=48000,
-            device=out_idx,
-            channels=2,
-            dtype="int16",
-            blocksize=1024,
-            callback=tx_out_cb,
+        alsa_dev = f"plughw:{getattr(self, 'startech_card', '4')},0"
+        self._tx_aplay = subprocess.Popen(
+            [
+                "aplay",
+                "-D", alsa_dev,
+                "-f", "S16_LE",
+                "-c", "2",
+                "-r", "48000",
+                "-t", "raw",
+                "-q",
+            ],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        self.tx_out.start()
 
-        cx_source = None
-        out = subprocess.check_output(["pactl", "list", "short", "sources"], text=True)
-        for line in out.splitlines():
-            if "CX31993" in line and ".monitor" not in line:
-                cx_source = line.split()[1]
-                break
-        if not cx_source:
-            raise RuntimeError("CX31993 mic source not found")
-
-        self._parec_proc = subprocess.Popen(
+        self._tx_parec = subprocess.Popen(
             [
                 "parecord",
                 "--raw",
-                f"--device={cx_source}",
+                f"--device={src_name}",
                 "--rate=48000",
                 "--channels=1",
                 "--format=float32le",
@@ -806,110 +702,131 @@ class WSJTXAudioBridge:
             stderr=subprocess.DEVNULL,
         )
 
-        def _voice_dsp_worker():
-            bytes_per_block = 1024 * 4
-            while self._voice_running and self._parec_proc is not None:
-                raw = self._parec_proc.stdout.read(bytes_per_block)
+        def _tx_worker():
+            bytes_per_block = 1024 * 1 * 4  # 1024 frames * 1 ch * 4 bytes (float32le)
+            silence = np.zeros((1024, 2), dtype=np.int16).tobytes()
+            while getattr(self, "_tx_running", False) and getattr(self, "_tx_parec", None) is not None:
+                raw = self._tx_parec.stdout.read(bytes_per_block)
                 if len(raw) < bytes_per_block:
                     break
-                mono = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
-                mono = self.voice_proc.process(mono, mic_gain=self.mic_gain)
-                i_sig, q_sig = self.tx_hilb.process(mono)
 
-                q_mod = q_sig if self.mode == "LSB" else -q_sig
-                if self.if_offset_hz != 0.0:
-                    n = np.arange(1024, dtype=np.float64)
-                    step = 2.0 * np.pi * self.if_offset_hz / 48000.0
-                    phases = self._tx_nco_phase + step * n
-                    self._tx_nco_phase = float((phases[-1] + step) % (2.0 * np.pi))
-                    iq_tx = (i_sig - 1j * q_mod) * np.exp(1j * phases)
-                    i_out, q_out = iq_tx.real, -iq_tx.imag
+                if not getattr(self, "_tx_gate", False):
+                    out_bytes = silence
                 else:
-                    i_out, q_out = i_sig, q_mod
+                    mono = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
+                    if self.voice_proc is not None:
+                        mono = self.voice_proc.process(mono, mic_gain=self.mic_gain)
 
-                phi = np.deg2rad(self.tx_phase_deg)
-                q_bal = (q_out * self.tx_gain) * np.cos(phi) + i_out * np.sin(phi)
-                scale = (self.tx_drive_pct / 100.0) * 32767.0
-                iq = np.column_stack((
-                    np.clip(scale * i_out, -32767, 32767),
-                    np.clip(scale * q_bal, -32767, 32767),
-                )).astype(np.int16)
-                try:
-                    tx_queue.put_nowait(iq)
-                except queue.Full:
-                    pass
+                    i_sig, q_sig = self.tx_hilb.process(mono)
+                    q_mod = q_sig if self.mode == "LSB" else -q_sig
+                    if self.if_offset_hz != 0.0:
+                        n = np.arange(len(mono), dtype=np.float64)
+                        step = 2.0 * np.pi * self.if_offset_hz / 48000.0
+                        phases = self._tx_nco_phase + step * n
+                        self._tx_nco_phase = float((phases[-1] + step) % (2.0 * np.pi))
+                        iq_tx = (i_sig - 1j * q_mod) * np.exp(1j * phases)
+                        i_out = iq_tx.real
+                        q_out = -iq_tx.imag
+                    else:
+                        i_out = i_sig
+                        q_out = q_mod
 
-        threading.Thread(target=_voice_dsp_worker, daemon=True).start()
-        print(f"SSB Voice TX Active via parecord ({cx_source})")
+                    phi = np.deg2rad(self.tx_phase_deg)
+                    q_bal = (q_out * self.tx_gain) * np.cos(phi) + i_out * np.sin(phi)
+
+                    scale = (self.tx_drive_pct / 100.0) * 32767.0
+                    iq = np.column_stack((
+                        np.clip(scale * i_out, -32767, 32767),
+                        np.clip(scale * q_bal, -32767, 32767),
+                    )).astype(np.int16)
+                    out_bytes = iq.tobytes()
+
+                if getattr(self, "_tx_aplay", None) is not None and self._tx_aplay.stdin is not None:
+                    try:
+                        self._tx_aplay.stdin.write(out_bytes)
+                        self._tx_aplay.stdin.flush()
+                    except Exception:
+                        err = self._tx_aplay.stderr.read().decode(errors="ignore").strip()
+                        if err:
+                            print(f"aplay TX stopped: {err}")
+                        break
+
+        threading.Thread(target=_tx_worker, daemon=True).start()
+        print(f"{'SSB Voice' if voice_mode else 'Digital'} TX Active: parecord ({src_name}) -> aplay ({alsa_dev})")
 
     def stop_tx_bridge(self):
-        for s in (self.tx_in, self.tx_out, getattr(self,"_cw_stream",None)):
-            if s is not None:
-                try:
-                    s.stop()
-                    s.close()
-                except Exception:
-                    pass
-        self.tx_in = None
-        self.tx_out = None
-        self._cw_stream = None
-        self._voice_running = False
+        """Instant zero-latency TX gate close + CW teardown."""
+        self._tx_gate = False
         self._cw_running = False
-        if getattr(self, "_parec_proc", None) is not None:
-            try:
-                self._parec_proc.terminate()
-                self._parec_proc.wait(timeout=0.2)
-            except Exception:
-                pass
-            self._parec_proc = None
-        if getattr(self, "_cw_pacat", None) is not None:
-            try:
-                self._cw_pacat.terminate()
-                self._cw_pacat.wait(timeout=0.2)
-            except Exception:
-                pass
-        self._cw_pacat = None
+        for proc_attr in ("_cw_pacat", "_cw_aplay"):
+            proc = getattr(self, proc_attr, None)
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                setattr(self, proc_attr, None)
+        time.sleep(0.06)
+
+    def _shutdown_tx_procs(self):
+        """Full teardown of TX subprocesses when switching sources or disconnecting."""
+        self._tx_gate = False
+        self._tx_running = False
+        for proc_attr in ("_tx_parec", "_tx_aplay"):
+            proc = getattr(self, proc_attr, None)
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                setattr(self, proc_attr, None)
+        time.sleep(0.06)
+
 
             
     def start_cw_bridge(self, drive_pct=35.0, tx_dev_idx=None, pitch_hz=700.0):
-        """Pre-warms StarTech I/Q TX stream + monotonic-paced G11_RX sidetone worker."""
+        """Pre-warms StarTech I/Q TX (aplay) + monotonic-paced G11_RX sidetone (pacat)."""
         self.tx_drive_pct = float(drive_pct)
         if getattr(self, "cw_gen", None) is None:
             self.cw_gen = CWShapedGenerator(fs=48000, pitch_hz=pitch_hz, ramp_ms=5.0)
         self.cw_gen.pitch_hz = float(pitch_hz)
-        if getattr(self, "_cw_running", False) and getattr(self, "_cw_stream", None) is not None:
+        if (
+            getattr(self, "_cw_running", False)
+            and getattr(self, "_cw_aplay", None) is not None
+            and self._cw_aplay.poll() is None
+        ):
             return
 
         self.stop_tx_bridge()
+        self._shutdown_tx_procs()
         self._cw_running = True
 
-        out_idx = tx_dev_idx
-        if out_idx is None or "CX31993" in sd.query_devices(out_idx)["name"]:
-            out_idx = self.find_device("USB Advance", is_input=False, min_ch=2)
-        if out_idx is None:
-            out_idx = self.startech_idx
-
-        def _cw_callback(outdata, frames, time_info, status):
-            if not getattr(self, "_cw_running", False):
-                outdata.fill(0)
-                raise sd.CallbackStop()
-            outdata[:] = self.cw_gen.render_iq(
-                frames=frames,
-                if_offset_hz=getattr(self, "if_offset_hz", 5000.0),
-                drive_pct=self.tx_drive_pct,
-                tx_gain=getattr(self, "tx_gain", 1.0),
-                tx_phase_deg=getattr(self, "tx_phase_deg", 0.0),
-            )
-
-        self._cw_stream = sd.OutputStream(
-            device=out_idx,
-            samplerate=48000,
-            channels=2,
-            dtype="int16",
-            blocksize=512,
-            callback=_cw_callback,
+        alsa_dev = f"plughw:{getattr(self, 'startech_card', '4')},0"
+        self._cw_aplay = subprocess.Popen(
+            [
+                "aplay",
+                "-D", alsa_dev,
+                "-f", "S16_LE",
+                "-c", "2",
+                "-r", "48000",
+                "-t", "raw",
+                "-q",
+            ],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        self._cw_stream.start()
 
         self._cw_pacat = subprocess.Popen(
             [
@@ -924,6 +841,29 @@ class WSJTXAudioBridge:
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
+
+        def _cw_iq_worker():
+            step_sec = 512.0 / 48000.0
+            next_tick = time.monotonic()
+            while getattr(self, "_cw_running", False) and getattr(self, "_cw_aplay", None) is not None:
+                try:
+                    iq = self.cw_gen.render_iq(
+                        frames=512,
+                        if_offset_hz=getattr(self, "if_offset_hz", 5000.0),
+                        drive_pct=self.tx_drive_pct,
+                        tx_gain=getattr(self, "tx_gain", 1.0),
+                        tx_phase_deg=getattr(self, "tx_phase_deg", 0.0),
+                    )
+                    self._cw_aplay.stdin.write(iq.tobytes())
+                    self._cw_aplay.stdin.flush()
+                except Exception:
+                    break
+                next_tick += step_sec
+                delay = next_tick - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_tick = time.monotonic()
 
         def _cw_sidetone_worker():
             step_sec = 256.0 / 48000.0
@@ -942,8 +882,9 @@ class WSJTXAudioBridge:
                 else:
                     next_tick = time.monotonic()
 
+        threading.Thread(target=_cw_iq_worker, daemon=True).start()
         threading.Thread(target=_cw_sidetone_worker, daemon=True).start()
-        print(f"CW Shaped I/Q + Sidetone Bridge Active ({pitch_hz:.0f} Hz)")
+        print(f"CW Shaped I/Q + Sidetone Bridge Active ({pitch_hz:.0f} Hz) -> aplay ({alsa_dev})")
 
 
 class CWShapedGenerator:
@@ -1082,5 +1023,20 @@ class IambicKeyer(threading.Thread):
 
     def stop(self):
         self.running = False
+        self.stop_tx_bridge()
+        self._shutdown_tx_procs()
+
+        for proc_attr in ("_rx_arec", "_rx_pacat"):
+            proc = getattr(self, proc_attr, None)
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+                setattr(self, proc_attr, None)
+
         
     
